@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 704.6534999999999 419" width="704.6534999999999" height="419" style="--bg:#FFFFFF;--fg:#1E293B;--line:#64748B;--muted:#475569;--surface:#F8FAFC;--border:#CBD5E1;background:var(--bg)">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap');
+  text { font-family: 'Inter', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<line class="lifeline" data-actor="Phone" x1="144.046" y1="70" x2="144.046" y2="389" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="PC" x1="558.0139999999999" y1="70" x2="558.0139999999999" y2="389" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="PC" data-to="Phone" data-label="BLE 广播: [专属 UUID + 当前时间窗口 Rolling_Tag]" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="558.0139999999999" y1="90" x2="144.046" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <rect x="211.52999999999997" y="71.85" width="279" height="16.3" rx="2" ry="2" fill="var(--bg)" />
+  <text x="351.03" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">BLE 广播: [专属 UUID + 当前时间窗口 Rolling_Tag]</text>
+</g>
+<g class="message" data-from="Phone" data-to="PC" data-label="发起连接，发送随机挑战数 Nonce_A (每次随机生成)" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="144.046" y1="172" x2="558.0139999999999" y2="172" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <rect x="200.02999999999997" y="153.85" width="302" height="16.3" rx="2" ry="2" fill="var(--bg)" />
+  <text x="351.03" y="162" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">发起连接，发送随机挑战数 Nonce_A (每次随机生成)</text>
+</g>
+<g class="message" data-from="PC" data-to="Phone" data-label="返回随机挑战数 Nonce_B + 签名 HMAC(Master_Key, Nonce_A + Nonce_B)" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="558.0139999999999" y1="212" x2="144.046" y2="212" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <rect x="148.52999999999997" y="193.85" width="405" height="16.3" rx="2" ry="2" fill="var(--bg)" />
+  <text x="351.03" y="202" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">返回随机挑战数 Nonce_B + 签名 HMAC(Master_Key, Nonce_A + Nonce_B)</text>
+</g>
+<g class="message" data-from="Phone" data-to="PC" data-label="发送手机签名 HMAC(Master_Key, Nonce_B + Nonce_A)" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="144.046" y1="267" x2="558.0139999999999" y2="267" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <rect x="198.52999999999997" y="248.85" width="305" height="16.3" rx="2" ry="2" fill="var(--bg)" />
+  <text x="351.03" y="257" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">发送手机签名 HMAC(Master_Key, Nonce_B + Nonce_A)</text>
+</g>
+<g class="message" data-from="Phone" data-to="PC" data-label="使用 AES-256-GCM(Session_Key) 加密投送剪贴板文本 / 交换 Wi-Fi Direct 密码" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="144.046" y1="349" x2="558.0139999999999" y2="349" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <rect x="135.52999999999997" y="330.85" width="431" height="16.3" rx="2" ry="2" fill="var(--bg)" />
+  <text x="351.03" y="339" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">使用 AES-256-GCM(Session_Key) 加密投送剪贴板文本 / 交换 Wi-Fi Direct 密码</text>
+</g>
+<g class="note" data-position="right" data-actors="Phone">
+  <polygon points="268.092,98 489.702,98 495.702,104 495.702,121 268.092,121" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="489.702,98 495.702,104 489.702,104" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="381.897" y="109.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">校验 Rolling_Tag 通过，且 RSSI &gt; -65dBm</text>
+</g>
+<g class="note" data-position="over" data-actors="Phone,PC">
+  <polygon points="219.70199999999994,125 476.358,125 482.358,131 482.358,148 219.70199999999994,148" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="476.358,125 482.358,131 476.358,131" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="351.03" y="136.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">2. 建立 GATT 连接并双向防伪握手 (耗时 ~20ms)</text>
+</g>
+<g class="note" data-position="right" data-actors="Phone">
+  <polygon points="268.092,220 519.402,220 525.402,226 525.402,243 268.092,243" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="519.402,220 525.402,226 519.402,226" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="396.747" y="231.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">验证电脑签名通过！(确认不是黑客重放广播)</text>
+</g>
+<g class="note" data-position="left" data-actors="PC">
+  <polygon points="150.3044999999999,275 425.3744999999999,275 431.3744999999999,281 431.3744999999999,298 150.3044999999999,298" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="425.3744999999999,275 431.3744999999999,281 425.3744999999999,281" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="290.83949999999993" y="286.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">验证手机签名通过！(确认不是陌生手机恶意连接)</text>
+</g>
+<g class="note" data-position="over" data-actors="Phone,PC">
+  <polygon points="217.02899999999997,302 479.03099999999995,302 485.03099999999995,308 485.03099999999995,325 217.02899999999997,325" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="479.03099999999995,302 485.03099999999995,308 479.03099999999995,308" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="351.03" y="313.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">3. 派生一次性会话密钥 Session_Key，加密传输</text>
+</g>
+<g class="actor" data-id="Phone" data-label="Android 手机 (持有 Master_Key)" data-type="participant">
+  <rect x="30.000000000000014" y="30" width="228.09199999999996" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="144.046" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Android 手机 (持有 Master_Key)</text>
+</g>
+<g class="actor" data-id="PC" data-label="Windows 电脑 (持有 Master_Key)" data-type="participant">
+  <rect x="441.3744999999999" y="30" width="233.279" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="558.0139999999999" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Windows 电脑 (持有 Master_Key)</text>
+</g>
+</svg>
