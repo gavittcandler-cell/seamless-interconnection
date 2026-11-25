@@ -38,6 +38,14 @@ python -u poc/ble_gatt_verify.py
 
 ## 3. 四阶段硬件验收流程
 
+> **ADB 自动化执行约定（面向 Agent / 自动化测试）**：
+> 当 `adb devices` 已连接可用测试手机时，**阶段 2~4 必须默认通过 ADB 自动完成，不要要求用户手动在手机上点击**（仅在未连接 ADB、需要物理插拔/解锁屏幕或系统级权限弹窗无法注入时才提示人工介入）。
+> - **拉起应用**：`adb -s <serial> shell monkey -p no.nordicsemi.android.mcp -c android.intent.category.LAUNCHER 1`
+> - **界面感知（非截图）**：通过 `adb -s <serial> shell uiautomator dump /sdcard/ui.xml` 拉取 UI 层级树 XML，解析控件的 `text`、`content-desc`、`resource-id` 及 `bounds` 矩形中心点，而非依赖截图识别。
+> - **交互执行**：使用 `adb -s <serial> shell input tap <x> <y>` 与 `input swipe` 完成扫描、筛选、展开、3 次断开/重连、开启 `Notify` 及读取；弹出输入法导致对话框位置上移时，需重新 `uiautomator dump` 获取 `SEND` 按钮最新坐标。
+> - **中文与长文本写入**：`input text` 仅支持 ASCII，发送中英文混合 UTF-8 文本时，可直接使用 nRF Connect 写入弹窗默认的 `BYTE ARRAY` 模式，将 UTF-8 字节转为十六进制 ASCII 字符串后通过 `input text` 填入并点击 `SEND`。
+> - **双通道核验**：应用层数据（`Advertising type`、`Service Data`、`0xFFF0`/`0xFFF1` 列表、电脑推送后的 `Value`）直接从 UI 层级树读取；建连耗时、MTU 协商及链路层异常通过 `adb -s <serial> logcat -d` 校验。
+
 ### 阶段 1：硬件识别与 WinRT 角色能力检查（10 秒）
 1. 在 PowerShell 查看蓝牙适配器芯片 ID（`VID/PID`）与驱动：
    ```powershell
@@ -84,3 +92,4 @@ python -u poc/ble_gatt_verify.py
 | 测试日期 | 蓝牙适配器 / 芯片 | 驱动 | 广播验证 | 建连与服务发现 | 结论 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | 2026-11-24 | `USB\VID_10D7&PID_B012`（炬芯 Actions ATS2851） | Microsoft 通用驱动 `bth.inf` | ✅ 通过（Legacy, `0xFFF0` + 8B HMAC） | ❌ 失败：`LL_VERSION_IND` 拖延 32s 或 40s 无回复，服务发现返回 `No services found`，触发 `Error 34` / `Error 8` 断连 | **不通过（固件缺陷）**，建议换用 Realtek RTL8761B/BW（`VID_0BDA`）或 Intel AX200/AX210（`VID_8087`） |
+| 2026-11-25 | `USB\VID_0BDA&PID_B851&MI_00`（绿联 Ugreen Bluetooth 5.4 Adapter，Realtek 方案） | Ugreen Semiconductor Corp. `2.1071.2412.2702`（`oem21.inf`） | ✅ 通过（Legacy, `0xFFF0` + 8B HMAC，RSSI `-48 dBm`） | ✅ 通过：3 次重连均 < 1s（0.58s / 0.27s / 0.96s），稳定刷出 `0xFFF0`/`0xFFF1`，持续在线 > 2m45s 零异常；MTU 协商 `517 B`，双向中英文短/长文本（14 B / 87 B / 138 B）无乱码 | **通过（验收合格）**（注：首次插入为 `VID_0BDA&PID_1A2B` 虚拟光驱模式，运行内置 `Setup.exe` 后切换为正式蓝牙适配器） |
