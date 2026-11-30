@@ -22,7 +22,11 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
+    <!-- Android 13+ (API >= 33) 通知权限：用于后台 Toast / 状态通知；若拒绝则自动降级 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
+        android:name=".SeamlessApp"
         android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
@@ -37,6 +41,31 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 透明无感 Activity：仅用于瞬时获取窗口焦点读取剪贴板并投送 -->
+        <activity
+            android:name=".ClipboardSendActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.SeamlessInterconnection.Translucent" />
+
+        <!-- 快捷设置磁贴 -->
+        <service
+            android:name=".SendClipboardTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_send"
+            android:label="投送剪贴板"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
 
     </application>
 </manifest>

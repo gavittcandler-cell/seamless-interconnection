@@ -55,6 +55,8 @@ class BleClientManager(
     private var currentDevice: BluetoothDevice? = null
     private var pendingBondDevice: BluetoothDevice? = null
     private var pendingWriteText: String? = null
+    private var pendingWriteTotalBytes: Int = 0
+    private val writeQueue = ArrayDeque<ByteArray>()
     private var currentMtu: Int = 23
     private var isChannelReady = false
     private var receiverRegistered = false
@@ -287,11 +289,35 @@ class BleClientManager(
             status: Int,
         ) {
             if (characteristic.uuid != BleConstants.CHAR_UUID) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                val failedText = pendingWriteText ?: ""
+                val totalLen = pendingWriteTotalBytes
+                pendingWriteText = null
+                pendingWriteTotalBytes = 0
+                writeQueue.clear()
+                mainHandler.post { listener.onMessageSent(failedText, totalLen, false, status) }
+                return
+            }
+
+            if (writeQueue.isNotEmpty()) {
+                val nextChunk = writeQueue.removeFirst()
+                val ok = writeCharacteristicCompat(g, characteristic, nextChunk)
+                if (!ok) {
+                    val failedText = pendingWriteText ?: ""
+                    val totalLen = pendingWriteTotalBytes
+                    pendingWriteText = null
+                    pendingWriteTotalBytes = 0
+                    writeQueue.clear()
+                    mainHandler.post { listener.onMessageSent(failedText, totalLen, false, -1) }
+                }
+                return
+            }
+
             val sent = pendingWriteText ?: ""
+            val totalLen = pendingWriteTotalBytes
             pendingWriteText = null
-            val bytesLen = sent.toByteArray(Charsets.UTF_8).size
-            val ok = status == BluetoothGatt.GATT_SUCCESS
-            mainHandler.post { listener.onMessageSent(sent, bytesLen, ok, status) }
+            pendingWriteTotalBytes = 0
+            mainHandler.post { listener.onMessageSent(sent, totalLen, true, status) }
         }
     }
 
@@ -307,6 +333,8 @@ class BleClientManager(
     }
 
     fun isBluetoothEnabled(): Boolean = adapter?.isEnabled == true
+
+    fun isChannelReady(): Boolean = isChannelReady
 
     fun startScan() {
         val btAdapter = adapter
@@ -387,13 +415,27 @@ class BleClientManager(
             return false
         }
         val payload = text.toByteArray(Charsets.UTF_8)
-        if (payload.size > currentMtu - 3) {
-            log("警告：文本字节数 (${payload.size} B) 超过单包载荷 (${currentMtu - 3} B)，可能被底层分片或截断")
+        // Android 13+ BluetoothGatt.writeCharacteristic 硬性限制单次写入 <= 512 B
+        val maxChunk = minOf(currentMtu - 3, 512).coerceAtLeast(20)
+        writeQueue.clear()
+        var offset = 0
+        while (offset < payload.size) {
+            val end = minOf(offset + maxChunk, payload.size)
+            writeQueue.addLast(payload.copyOfRange(offset, end))
+            offset = end
+        }
+        val chunkCount = writeQueue.size
+        if (chunkCount > 1) {
+            log("文本共 ${payload.size} B，超过单包上限 ($maxChunk B)，自动分 $chunkCount 片连续发送...")
         }
         pendingWriteText = text
-        val ok = writeCharacteristicCompat(g, ch, payload)
+        pendingWriteTotalBytes = payload.size
+        val firstChunk = writeQueue.removeFirst()
+        val ok = writeCharacteristicCompat(g, ch, firstChunk)
         if (!ok) {
             pendingWriteText = null
+            pendingWriteTotalBytes = 0
+            writeQueue.clear()
             log("发起写入失败 (writeCharacteristic 返回 false)")
         }
         return ok

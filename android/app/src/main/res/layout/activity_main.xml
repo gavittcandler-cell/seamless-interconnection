@@ -10,7 +10,7 @@
         android:id="@+id/tvTitle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="跨设备无感互联 · M1 BLE 验证"
+        android:text="跨设备无感互联 · M2 剪贴板投送"
         android:textSize="18sp"
         android:textStyle="bold"
         android:textColor="#1F2937"
@@ -91,39 +91,54 @@
     <ListView
         android:id="@+id/lvDevices"
         android:layout_width="match_parent"
-        android:layout_height="120dp"
+        android:layout_height="100dp"
         android:background="#FFFFFF"
         android:divider="#E5E7EB"
         android:dividerHeight="1dp" />
 
-    <!-- 文本发送区 -->
+    <!-- M2 剪贴板投送与快捷磁贴控制区 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:paddingTop="10dp"
-        android:paddingBottom="6dp"
-        android:gravity="center_vertical">
+        android:orientation="vertical"
+        android:background="#FFFFFF"
+        android:padding="10dp"
+        android:layout_marginTop="10dp"
+        android:elevation="1dp">
 
-        <EditText
-            android:id="@+id/etMessage"
-            android:layout_width="0dp"
+        <TextView
+            android:id="@+id/tvClipboardPreview"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:hint="输入要发送到 Windows 的文本"
-            android:text="Hello from Android M1! 你好，无感互联！"
-            android:textSize="13sp"
-            android:background="#FFFFFF"
-            android:padding="10dp"
-            android:maxLines="2" />
+            android:text="最新剪贴板：点击下方按钮读取并投送"
+            android:textSize="12sp"
+            android:textColor="#374151"
+            android:maxLines="2"
+            android:ellipsize="end"
+            android:paddingBottom="8dp" />
 
-        <Button
-            android:id="@+id/btnSend"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:text="发送文本"
-            android:textSize="13sp" />
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnSendClipboard"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1.3"
+                android:text="读取剪贴板并投送"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnAddTile"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
+                android:text="添加快捷磁贴"
+                android:textSize="13sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 双向消息与事件日志区 -->
@@ -132,7 +147,7 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingTop="4dp"
+        android:paddingTop="8dp"
         android:paddingBottom="4dp">
 
         <TextView

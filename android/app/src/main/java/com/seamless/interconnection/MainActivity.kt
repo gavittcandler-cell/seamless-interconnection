@@ -1,13 +1,15 @@
 package com.seamless.interconnection
 
 import android.Manifest
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
@@ -15,12 +17,10 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MainActivity : AppCompatActivity(), BleClientListener {
 
+    private lateinit var app: SeamlessApp
     private lateinit var bleManager: BleClientManager
     private lateinit var tvStatus: TextView
     private lateinit var tvDeviceInfo: TextView
@@ -28,8 +28,9 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private lateinit var btnReconnect: Button
     private lateinit var btnDisconnect: Button
     private lateinit var lvDevices: ListView
-    private lateinit var etMessage: EditText
-    private lateinit var btnSend: Button
+    private lateinit var tvClipboardPreview: TextView
+    private lateinit var btnSendClipboard: Button
+    private lateinit var btnAddTile: Button
     private lateinit var tvLog: TextView
     private lateinit var svLog: ScrollView
     private lateinit var tvClearLog: TextView
@@ -39,25 +40,36 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private var isScanningUi = false
     private var pendingAction: (() -> Unit)? = null
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
-
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val allGranted = result.values.all { it }
         if (allGranted) {
-            appendLog("蓝牙权限已授予")
+            app.recordLog("蓝牙权限已授予")
             pendingAction?.invoke()
         } else {
-            appendLog("权限被拒绝：$result")
+            app.recordLog("权限被拒绝：$result")
             Toast.makeText(this, "需要蓝牙权限才能扫描和连接设备", Toast.LENGTH_SHORT).show()
         }
         pendingAction = null
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            app.recordLog("通知权限已授予（磁贴投送将走零遮挡模式）")
+        } else {
+            app.recordLog("通知权限未授予（磁贴投送将自动降级为前台等回执模式）")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        app = application as SeamlessApp
+        bleManager = app.bleManager
 
         tvStatus = findViewById(R.id.tvStatus)
         tvDeviceInfo = findViewById(R.id.tvDeviceInfo)
@@ -65,17 +77,15 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         btnReconnect = findViewById(R.id.btnReconnect)
         btnDisconnect = findViewById(R.id.btnDisconnect)
         lvDevices = findViewById(R.id.lvDevices)
-        etMessage = findViewById(R.id.etMessage)
-        btnSend = findViewById(R.id.btnSend)
+        tvClipboardPreview = findViewById(R.id.tvClipboardPreview)
+        btnSendClipboard = findViewById(R.id.btnSendClipboard)
+        btnAddTile = findViewById(R.id.btnAddTile)
         tvLog = findViewById(R.id.tvLog)
         svLog = findViewById(R.id.svLog)
         tvClearLog = findViewById(R.id.tvClearLog)
 
         deviceAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, mutableListOf())
         lvDevices.adapter = deviceAdapter
-
-        bleManager = BleClientManager(applicationContext, this)
-        bleManager.register()
 
         btnScan.setOnClickListener {
             runWithBlePermissions {
@@ -118,29 +128,100 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             }
         }
 
-        btnSend.setOnClickListener {
-            val text = etMessage.text.toString()
-            if (text.isEmpty()) {
-                Toast.makeText(this, "请输入要发送的文本", Toast.LENGTH_SHORT).show()
+        btnSendClipboard.setOnClickListener {
+            val text = ClipboardHelper.readLatestText(this)
+            if (text == null) {
+                tvClipboardPreview.text = "最新剪贴板：（空）"
+                app.recordLog("[前台投送] 剪贴板为空")
+                Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            bleManager.sendText(text)
+            val byteLen = text.toByteArray(Charsets.UTF_8).size
+            tvClipboardPreview.text = "最新剪贴板 ($byteLen B)：$text"
+            app.recordLog("[前台投送] 读取剪贴板 ($byteLen B): $text")
+            if (!bleManager.sendText(text)) {
+                Toast.makeText(this, "BLE 通道未就绪，请先连接电脑", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnAddTile.setOnClickListener {
+            requestAddQuickSettingsTile()
         }
 
         tvClearLog.setOnClickListener {
+            app.clearLogs()
             tvLog.text = ""
         }
 
-        appendLog("M1 验证 App 已启动（Service=0xFFF0, Char=0xFFF1）")
+        restoreUiSnapshot()
+        requestNotificationPermissionOnceIfNeeded()
     }
 
-    override fun onDestroy() {
-        bleManager.release()
-        super.onDestroy()
+    private fun requestNotificationPermissionOnceIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val prefs = getSharedPreferences(BleConstants.PREFS_NAME, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_ASKED_NOTIFICATION, false)) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        prefs.edit().putBoolean(KEY_ASKED_NOTIFICATION, true).apply()
+        if (!granted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        app.attachUiListener(this)
+        restoreUiSnapshot()
+    }
+
+    override fun onStop() {
+        app.attachUiListener(null)
+        super.onStop()
+    }
+
+    private fun restoreUiSnapshot() {
+        val st = app.lastUiState
+        onStateChanged(st.stateText, st.deviceName, st.address, st.bondState, st.mtu)
+        onDevicesUpdated(app.lastDiscoveredDevices)
+        tvLog.text = app.getLogSnapshot()
+        svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun requestAddQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val sbm = getSystemService(StatusBarManager::class.java)
+            if (sbm == null) {
+                Toast.makeText(this, "系统不支持快捷磁贴弹窗，请下拉面板手动编辑添加", Toast.LENGTH_LONG).show()
+                return
+            }
+            val component = ComponentName(this, SendClipboardTileService::class.java)
+            val icon = Icon.createWithResource(this, R.drawable.ic_tile_send)
+            sbm.requestAddTileService(
+                component,
+                "投送剪贴板",
+                icon,
+                mainExecutor,
+            ) { resultCode ->
+                val desc = when (resultCode) {
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "快捷磁贴已添加到下拉面板"
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "快捷磁贴已在下拉面板中"
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED -> "用户取消添加快捷磁贴"
+                    else -> "添加磁贴返回码: $resultCode"
+                }
+                app.recordLog("[磁贴] $desc")
+                Toast.makeText(this, desc, Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(this, "请下拉系统快捷面板，点击编辑并将「投送剪贴板」拖入面板", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onLog(message: String) {
-        appendLog(message)
+        tvLog.append("$message\n")
+        svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
     }
 
     override fun onStateChanged(
@@ -170,12 +251,11 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     override fun onMessageReceived(text: String, byteLength: Int) {
-        appendLog("[电脑 -> 手机] ($byteLength B): $text")
+        // 日志已由 SeamlessApp 统一记录并回调 onLog
     }
 
     override fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int) {
-        val tag = if (success) "成功" else "失败(status=$status)"
-        appendLog("[手机 -> 电脑] ($byteLength B) $tag: $text")
+        // 日志已由 SeamlessApp 统一记录并回调 onLog
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -203,9 +283,7 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         }
     }
 
-    private fun appendLog(line: String) {
-        val ts = timeFormat.format(Date())
-        tvLog.append("[$ts] $line\n")
-        svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
+    companion object {
+        private const val KEY_ASKED_NOTIFICATION = "asked_notification_permission"
     }
 }

@@ -1,0 +1,113 @@
+package com.seamless.interconnection
+
+import android.app.Application
+import android.util.Log
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class BleUiState(
+    val stateText: String = "未连接",
+    val deviceName: String? = null,
+    val address: String? = null,
+    val bondState: Int? = null,
+    val mtu: Int? = null,
+)
+
+class SeamlessApp : Application(), BleClientListener {
+
+    lateinit var bleManager: BleClientManager
+        private set
+
+    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+    private val logHistory = ArrayDeque<String>()
+    private var uiListener: BleClientListener? = null
+    private var pendingSendResultCallback: ((Boolean, Int, String) -> Unit)? = null
+
+    var lastUiState: BleUiState = BleUiState()
+        private set
+
+    var lastDiscoveredDevices: List<DiscoveredDevice> = emptyList()
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        bleManager = BleClientManager(applicationContext, this)
+        bleManager.register()
+        recordLog("M2 应用进程已初始化（Service=0xFFF0, Char=0xFFF1）")
+    }
+
+    fun attachUiListener(listener: BleClientListener?) {
+        uiListener = listener
+    }
+
+    fun setPendingSendResultCallback(callback: ((Boolean, Int, String) -> Unit)?) {
+        pendingSendResultCallback = callback
+    }
+
+    fun getLogSnapshot(): String = synchronized(logHistory) {
+        logHistory.joinToString("\n") + if (logHistory.isNotEmpty()) "\n" else ""
+    }
+
+    fun clearLogs() {
+        synchronized(logHistory) { logHistory.clear() }
+    }
+
+    fun recordLog(message: String) {
+        val line = "[${timeFormat.format(Date())}] $message"
+        synchronized(logHistory) {
+            logHistory.addLast(line)
+            while (logHistory.size > 200) {
+                logHistory.removeFirst()
+            }
+        }
+        uiListener?.onLog(line)
+    }
+
+    override fun onLog(message: String) {
+        recordLog(message)
+    }
+
+    override fun onStateChanged(
+        stateText: String,
+        deviceName: String?,
+        address: String?,
+        bondState: Int?,
+        mtu: Int?,
+    ) {
+        lastUiState = BleUiState(stateText, deviceName, address, bondState, mtu)
+        uiListener?.onStateChanged(stateText, deviceName, address, bondState, mtu)
+    }
+
+    override fun onDevicesUpdated(devices: List<DiscoveredDevice>) {
+        lastDiscoveredDevices = devices
+        uiListener?.onDevicesUpdated(devices)
+    }
+
+    override fun onMessageReceived(text: String, byteLength: Int) {
+        recordLog("[电脑 -> 手机] ($byteLength B): $text")
+        uiListener?.onMessageReceived(text, byteLength)
+    }
+
+    override fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int) {
+        val tag = if (success) "成功" else "失败(status=$status)"
+        recordLog("[手机 -> 电脑] ($byteLength B) $tag: $text")
+        val preview = if (text.length > 20) text.take(20) + "…" else text
+        val toastText = if (success) {
+            "投送成功: $preview"
+        } else {
+            "投送失败 (status=$status)，请检查电脑端服务"
+        }
+        val fallbackCb = pendingSendResultCallback
+        pendingSendResultCallback = null
+        if (fallbackCb != null) {
+            Log.i("SeamlessApp", "Delivering send result to foreground fallback Activity: $toastText")
+            fallbackCb.invoke(success, status, toastText)
+        } else {
+            Log.i("SeamlessApp", "Toast feedback (background/default): $toastText")
+            Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
+        }
+        uiListener?.onMessageSent(text, byteLength, success, status)
+    }
+}

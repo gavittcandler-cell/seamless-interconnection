@@ -1,0 +1,142 @@
+package com.seamless.interconnection
+
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
+
+/**
+ * 透明无感 Activity：
+ * 由快捷设置磁贴 (TileService) 拉起，在拿到窗口焦点的瞬间读取最新一条剪贴板文本并通过 BLE 投送。
+ * - 若系统已允许本应用通知：发起写入后立即关闭（零触摸遮挡），由 SeamlessApp 在异步回执后弹 Toast。
+ * - 若未允许本应用通知（降级模式）：短暂保持前台等待异步回执（约 100~300 ms，上限 1.5 s），
+ *   在前台直接弹出成功/失败 Toast 后立即关闭，避免被 Android 13+ NotificationService 静默拦截。
+ */
+class ClipboardSendActivity : AppCompatActivity() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var handled = false
+    private var waitingForFallbackResult = false
+
+    private val focusTimeout = Runnable {
+        if (!handled) {
+            handled = true
+            val app = application as SeamlessApp
+            app.recordLog("[磁贴投送] 等待窗口焦点超时，自动关闭透明 Activity")
+            Log.w(TAG, "Timed out waiting for window focus")
+            Toast.makeText(this, "未能获取剪贴板焦点，请重试", Toast.LENGTH_SHORT).show()
+            finishSilently()
+        }
+    }
+
+    private val resultTimeout = Runnable {
+        if (waitingForFallbackResult) {
+            waitingForFallbackResult = false
+            val app = application as SeamlessApp
+            app.setPendingSendResultCallback(null)
+            app.recordLog("[磁贴投送][降级模式] 等待电脑回执超时，自动关闭透明 Activity")
+            Log.w(TAG, "Timed out waiting for BLE write callback in fallback mode")
+            Toast.makeText(this, "投送超时，请检查电脑连接", Toast.LENGTH_SHORT).show()
+            finishSilently()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        (application as SeamlessApp).recordLog("[磁贴投送] 透明 Activity 已启动，等待获取窗口焦点...")
+        handler.postDelayed(focusTimeout, 2000L)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || handled) return
+        handled = true
+        handler.removeCallbacks(focusTimeout)
+
+        // 稍等 50ms 确保 MIUI/HyperOS 窗口焦点完全提交后再读取剪贴板
+        window.decorView.postDelayed({
+            performClipboardSend()
+        }, 50L)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(focusTimeout)
+        handler.removeCallbacks(resultTimeout)
+        if (waitingForFallbackResult) {
+            waitingForFallbackResult = false
+            (application as SeamlessApp).setPendingSendResultCallback(null)
+        }
+        super.onDestroy()
+    }
+
+    private fun performClipboardSend() {
+        val app = application as SeamlessApp
+        val text = ClipboardHelper.readLatestText(this)
+        if (text == null) {
+            app.recordLog("[磁贴投送] 剪贴板为空或读取受限（primaryClip=null）")
+            Log.w(TAG, "Clipboard is empty or null")
+            Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
+            finishSilently()
+            return
+        }
+
+        val preview = if (text.length > 24) text.take(24) + "…" else text
+        val byteLen = text.toByteArray(Charsets.UTF_8).size
+        app.recordLog("[磁贴投送] 已读取剪贴板 ($byteLen B): $preview")
+        Log.i(TAG, "Read clipboard ($byteLen B): $preview")
+
+        if (!app.bleManager.isChannelReady()) {
+            app.recordLog("[磁贴投送] 失败：BLE 通道未就绪，请先在主界面连接电脑")
+            Toast.makeText(this, "未连接电脑，无法投送", Toast.LENGTH_SHORT).show()
+            finishSilently()
+            return
+        }
+
+        val notificationsEnabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (notificationsEnabled) {
+            // 默认最优路径：有通知权限，立即关闭透明窗口（零触摸遮挡），由 SeamlessApp 异步弹 Toast
+            app.setPendingSendResultCallback(null)
+            val sent = app.bleManager.sendText(text)
+            if (!sent) {
+                Toast.makeText(this, "投送发起失败（本地蓝牙栈未接受请求）", Toast.LENGTH_SHORT).show()
+            }
+            finishSilently()
+        } else {
+            // 降级路径：无通知权限，在前台短暂等待 Windows 异步回执后再弹 Toast 并关闭
+            waitingForFallbackResult = true
+            app.recordLog("[磁贴投送] 未开启通知权限，启用降级模式（前台等待回执后提示）")
+            Log.i(TAG, "Notifications disabled, waiting for BLE write callback in foreground fallback mode")
+            app.setPendingSendResultCallback { _, _, toastText ->
+                if (!waitingForFallbackResult) return@setPendingSendResultCallback
+                waitingForFallbackResult = false
+                handler.removeCallbacks(resultTimeout)
+                Log.i(TAG, "Fallback foreground Toast: $toastText")
+                Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
+                finishSilently()
+            }
+            handler.postDelayed(resultTimeout, 1500L)
+
+            val sent = app.bleManager.sendText(text)
+            if (!sent) {
+                waitingForFallbackResult = false
+                handler.removeCallbacks(resultTimeout)
+                app.setPendingSendResultCallback(null)
+                Toast.makeText(this, "投送发起失败（本地蓝牙栈未接受请求）", Toast.LENGTH_SHORT).show()
+                finishSilently()
+            }
+        }
+    }
+
+    private fun finishSilently() {
+        finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+    }
+
+    companion object {
+        private const val TAG = "ClipboardSendActivity"
+    }
+}
