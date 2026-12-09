@@ -27,15 +27,17 @@
 
 ---
 
-## 二、实施与验证过程（对照 M1 验收项）
+## 二、实施与验证过程
 
 ### 1. 应用开发与首次构建
 - 搭建 `android/` Gradle 工程（AGP 8.7.3 / Kotlin 2.0.21 / Gradle 8.10.2 / JDK 17），编译产出 Debug APK 并通过 ADB 安装至 K70。
 - **小插曲 1**：首次通过 ADB 安装时，MIUI/HyperOS 因「USB 安装」限制及锁屏状态返回 `INSTALL_FAILED_USER_RESTRICTED`；解锁并开启「USB 安装」后顺利安装成功。
 
 ### 2. 首次系统级蓝牙配对（SMP Bonding）
-- **遇到的问题**：初版代码在扫描发现 `QH-11193980D1` 后直接调用 `device.createBond()`，0.46 秒即从 `BONDING` 退回 `BOND_NONE`。抓取手机 `logcat` 定位到底层原因为 `btm_acl_disconnected: reason=62 (HCI_ERR_CONN_FAILED_ESTABLISHMENT)`（刚停扫描即裸调 `createBond()` 导致底层 LE 建连建立失败，SMP 同步中止）。
-- **修复方式**：将配对时机改为「停扫描后短延迟 200ms → 先通过 `connectGatt(..., TRANSPORT_LE)` 建立稳定的 BLE 链路并完成 MTU 协商与 GATT 服务发现 → 在已稳定链路上调用 `createBond()` 触发系统配对 → 监听到 `BOND_BONDED` 后自动继续写入 `0x2902` CCCD 开启 Notify 订阅」。
+- **发现的问题**：初版代码在扫描发现 `QH-11193980D1` 后直接调用 `device.createBond()`配对，0.46 秒即从 `BONDING` 退回 `BOND_NONE`。
+- **问题定位：**抓取手机 `logcat` 内容：先返回0x3E表示建连失败，再收到SMP_FAIL，定位为链路层问题而非SMP问题
+- **原因：**大概率为application层的stopScan()和createBond()异步请求在蓝牙模块上造成的时序竞争问题。
+- **修复方式**：将配对时机改到建立稳定LE连接之后
 - **验证结果**：✅ 通过。成功拉起手机与 Windows 双端系统配对弹窗（Numeric Comparison，6 位配对码 `012239`），双端确认后于 26.5 秒内完成绑定（`NONE -> BONDING -> BONDED`），自动完成 Notify 订阅进入「已就绪（可双向收发）」。
 
 ### 3. 双向 UTF-8 文本互发
@@ -58,34 +60,4 @@
 
 ## 三、关键技术结论沉淀
 
-问题背景：
-在设备进行首次系统级蓝牙配对时，初版android侧代码在停止扫描之后，在未建连情况下直接调用createBond()进行建连，间隔实测15ms。底层实测选择的连接类型为LE连接，由系统蓝牙协议栈负责建连。停止扫描和createBond()为异步请求
-
-问题表现：
-在createBond()中的建连环节，手机蓝牙模块未接收到连接请求的回包，未建立连接并导致后续配对失败。
-logcat内容：先返回0x3E表示建连失败，再收到SMP_FAIL，定位为链路层问题而非SMP问题
-
-原因分析：
-android侧主机协议栈下发了建连指令，根据单边日志，无法确定具体出错环节。归纳可能原因如下：
-建连请求发送路径：
-1.android蓝牙模块在异步请求中出现时序竞争，导致未实际发包；
-2.空中丢包
-3.windows蓝牙适配器接收处理问题
-建连请求响应路径：
-1.windows蓝牙适配器处理发包问题
-2.空中丢包
-3.android蓝牙模块接收处理问题
-
-实验验证：
-前提：受限于application和controller之间的黑盒隔离、缺少空口抓包设备，本次不对硬件、物理信道层面进行测试
-实验情况：修改android侧代码，在停止扫描之后，引入200ms延时。再通过connectGatt()建立指定的BLE连接，最后进行createBond()。
-实验结果：成功建连。后续未进行首次配对的反复测试
-
-结果分析：
-大概率为application层的stopScan()和createBond()异步请求在蓝牙模块上造成的时序竞争问题
-小概率为硬件、物理信道层面的偶发丢包
-可多次测试首次配对场景确定真实原因
-
-结论：
-在application层发起可能引起硬件射频状态转变的异步请求时，可能出现时序竞争导致错误。
-修改的代码将建连和绑定解耦，引入状态容错并确定了建连类型；增加延迟避免可能的时序竞争
+	1. **Windows广播+Android建连配对的路径可行**：Windows广播->Android应用扫描并筛选，得到封装蓝牙地址的对象->扫描停止，延迟建连-> MTU 协商与 GATT 服务发现-> 系统配对->订阅特征值描述CCCD

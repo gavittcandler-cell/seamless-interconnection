@@ -32,7 +32,7 @@
       <td>Java API Framework</td>
       <td></td>
       <td></td>
-      <td>notification manager service：<br>android 13+起，静默拦截无通知权限的非前台应用的toast请求</td>
+      <td>notification manager service：<br>android 13+起，静默拦截无通知权限的非前台应用的toast请求<br>BluetoothGatt：跨进程调用蓝牙进程</td>
     </tr>
     <tr>
       <td>Native C/C++ Libraries &amp; ART</td>
@@ -50,10 +50,11 @@
       <td>Linux Kernel</td>
       <td></td>
       <td></td>
-      <td></td>
+      <td>Binder 驱动：实现跨进程数据搬运和进程唤醒</td>
     </tr>
   </tbody>
 </table>
+
 
 
 

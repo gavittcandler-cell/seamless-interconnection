@@ -32,7 +32,7 @@
       <td>GATT</td>
       <td></td>
       <td></td>
-      <td></td>
+      <td>GATT数据库：基于ATT平铺的表形式存储系统自带和应用登记的GATT服务，一段连续区域为一个GATT服务。<br>GATT服务：固定1行服务声明+n个[2行特征值（声明+值）+可选行数的特征值描述符]<br>GATT数据库中，每一行在该表内的唯一标识符被称为属性句柄</td>
     </tr>
     <tr>
       <td>ATT</td>
@@ -80,9 +80,15 @@
 </table>
 
 
+
 ## 2. 建连流程
 
 链路层建连 (LL) → 版本握手与参数协商 (LL) → MTU 协商 (ATT) → 服务发现 (GATT) → 数据收发 (GATT / Application)
+
+Android 端 BLE 通道可用性依赖链：
+[应用进程] 进程存活 → 持有 BluetoothGatt 对象
+ ──(Binder 跨进程)──
+[蓝牙进程] 客户端登记有效 → BLE 物理链路已连接 → GATT 通道就绪（MTU / 服务发现 / CCCD）
 
 ## 3. 故障模式
 
@@ -144,4 +150,3 @@
     </tr>
   </tbody>
 </table>
-
