@@ -117,14 +117,14 @@ Android 端 BLE 通道可用性依赖链：
       <td>Link Layer</td>
       <td>PHY（信号差）<br>对端 Controller 固件</td>
       <td>缩短距离、去掉遮挡后看 RSSI 和结果是否变化；<br>换硬件对照</td>
-      <td><a href="../worklogs/M0_BLE连接建立测试.md">问题一</a></td>
+      <td><a href="../worklogs/M1_BLE连接建立测试.md">问题一</a></td>
     </tr>
     <tr>
       <td>服务发现返回空列表</td>
       <td>GATT</td>
       <td>对端 Controller 固件</td>
       <td>换一个适配器对照</td>
-      <td><a href="../worklogs/M0_BLE连接建立测试.md">问题二</a></td>
+      <td><a href="../worklogs/M1_BLE连接建立测试.md">问题二</a></td>
     </tr>
     <tr>
       <td>停扫描后立即 <code>createBond()</code>，0.46s 退回 <code>BOND_NONE</code>（<code>SMP_FAIL</code>）</td>
@@ -132,21 +132,21 @@ Android 端 BLE 通道可用性依赖链：
       <td>Link Layer<br>
           PHY（偶发空口丢包）</td>
       <td><code>logcat</code> 先报 0x3E(链路层连接建立失败)<br>再报 SMP_FAIL(SMP失败)；
-      <td><a href="../worklogs/M1_Android端BLE通信与配对.md">首次配对排查</a></td>
+      <td><a href="../worklogs/M2_Android端BLE通信与配对.md">首次配对排查</a></td>
     </tr>
     <tr>
       <td>单次写入881 B时 App 闪退</td>
       <td>Application</td>
       <td>ATT硬约束：单个特征值最大长度512 B，Android 13+ 在JAVA API入口直接拦截</td>
       <td>logcat查看报错详情，对照蓝牙规范和Android接口源码
-      <td><a href="../worklogs/M2_磁贴无感读取和投送.md">文本超限排查</a></td>
+      <td><a href="../worklogs/M3_磁贴无感读取和投送.md">文本超限排查</a></td>
     </tr>
     <tr>
       <td>电脑端停止GATT服务后仍保持BLE连接，Android侧写入依旧异步返回投送成功toast</td>
       <td>Application</td>
       <td>Android侧的toast提示逻辑出错</td>
       <td>对Android源码中toast触发条件进行审查</td>
-      <td><a href="../worklogs/M2_磁贴无感读取和投送.md">异步回执排查</a></td>
+      <td><a href="../worklogs/M3_磁贴无感读取和投送.md">异步回执排查</a></td>
     </tr>
   </tbody>
 </table>

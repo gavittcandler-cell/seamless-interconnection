@@ -88,27 +88,27 @@ class ClipboardSendActivity : AppCompatActivity() {
         app.recordLog("[磁贴投送] 已读取剪贴板 ($byteLen B): $preview")
         Log.i(TAG, "Read clipboard ($byteLen B): $preview")
 
-        if (!app.bleManager.isChannelReady()) {
-            app.recordLog("[磁贴投送] 失败：BLE 通道未就绪，请先在主界面连接电脑")
-            Toast.makeText(this, "未连接电脑，无法投送", Toast.LENGTH_SHORT).show()
-            finishSilently()
-            return
-        }
-
+        val needConnectFirst = !app.bleManager.isChannelReady()
         val notificationsEnabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
         if (notificationsEnabled) {
             // 默认最优路径：有通知权限，立即关闭透明窗口（零触摸遮挡），由 SeamlessApp 异步弹 Toast
             app.setPendingSendResultCallback(null)
-            val sent = app.bleManager.sendText(text)
-            if (!sent) {
-                Toast.makeText(this, "投送发起失败（本地蓝牙栈未接受请求）", Toast.LENGTH_SHORT).show()
+            val accepted = app.bleManager.sendTextOrConnectAndSend(text)
+            if (!accepted) {
+                val msg = if (!app.bleManager.isBluetoothEnabled()) {
+                    "蓝牙未开启，无法投送"
+                } else {
+                    "未配对电脑，请先在主界面配对"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
             finishSilently()
         } else {
-            // 降级路径：无通知权限，在前台短暂等待 Windows 异步回执后再弹 Toast 并关闭
+            // 降级路径：无通知权限，在前台等待建连及 Windows 异步回执后弹 Toast 再关闭
             waitingForFallbackResult = true
-            app.recordLog("[磁贴投送] 未开启通知权限，启用降级模式（前台等待回执后提示）")
-            Log.i(TAG, "Notifications disabled, waiting for BLE write callback in foreground fallback mode")
+            val timeoutMs = if (needConnectFirst) 6000L else 1500L
+            app.recordLog("[磁贴投送] 未开启通知权限，启用降级模式（前台等待回执，上限 ${timeoutMs}ms）")
+            Log.i(TAG, "Notifications disabled, waiting in foreground fallback mode (timeout=${timeoutMs}ms)")
             app.setPendingSendResultCallback { _, _, toastText ->
                 if (!waitingForFallbackResult) return@setPendingSendResultCallback
                 waitingForFallbackResult = false
@@ -117,14 +117,19 @@ class ClipboardSendActivity : AppCompatActivity() {
                 Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
                 finishSilently()
             }
-            handler.postDelayed(resultTimeout, 1500L)
+            handler.postDelayed(resultTimeout, timeoutMs)
 
-            val sent = app.bleManager.sendText(text)
-            if (!sent) {
+            val accepted = app.bleManager.sendTextOrConnectAndSend(text)
+            if (!accepted) {
                 waitingForFallbackResult = false
                 handler.removeCallbacks(resultTimeout)
                 app.setPendingSendResultCallback(null)
-                Toast.makeText(this, "投送发起失败（本地蓝牙栈未接受请求）", Toast.LENGTH_SHORT).show()
+                val msg = if (!app.bleManager.isBluetoothEnabled()) {
+                    "蓝牙未开启，无法投送"
+                } else {
+                    "未配对电脑，请先在主界面配对"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 finishSilently()
             }
         }

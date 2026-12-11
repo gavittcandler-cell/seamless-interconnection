@@ -23,18 +23,34 @@ class SendClipboardTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val app = application as SeamlessApp
+
+        if (!BleKeepAliveService.hasBluetoothConnectPermission(this)) {
+            app.recordLog("[磁贴点击] 未授予蓝牙权限，不拉起前台服务，跳转主界面引导授权")
+            Log.w(TAG, "Tile clicked without BLUETOOTH_CONNECT, launching MainActivity")
+            val mainIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(MainActivity.EXTRA_REQUEST_BLE_PERMISSION, true)
+            }
+            launchActivityAndCollapse(mainIntent, REQUEST_CODE_MAIN, app)
+            return
+        }
+
+        BleKeepAliveService.startIfPermitted(this, "快捷磁贴")
         app.recordLog("[磁贴点击] 收到快捷磁贴点击事件，拉起透明 Activity...")
         Log.i(TAG, "Tile clicked, launching ClipboardSendActivity")
 
         val intent = Intent(this, ClipboardSendActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
+        launchActivityAndCollapse(intent, REQUEST_CODE_SEND, app)
+    }
 
+    private fun launchActivityAndCollapse(intent: Intent, requestCode: Int, app: SeamlessApp) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val pendingIntent = PendingIntent.getActivity(
                     this,
-                    REQUEST_CODE_SEND,
+                    requestCode,
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
@@ -44,13 +60,14 @@ class SendClipboardTileService : TileService() {
                 startActivityAndCollapse(intent)
             }
         } catch (e: Exception) {
-            app.recordLog("[磁贴点击] 拉起透明 Activity 异常: ${e.message}")
-            Log.e(TAG, "Failed to start ClipboardSendActivity", e)
+            app.recordLog("[磁贴点击] 拉起目标 Activity 异常: ${e.message}")
+            Log.e(TAG, "Failed to start activity from tile", e)
         }
     }
 
     companion object {
         private const val TAG = "SendClipboardTile"
         private const val REQUEST_CODE_SEND = 1001
+        private const val REQUEST_CODE_MAIN = 1002
     }
 }

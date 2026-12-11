@@ -10,7 +10,7 @@
         android:id="@+id/tvTitle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="跨设备无感互联 · M2 剪贴板投送"
+        android:text="跨设备无感互联 · M3a 进程保活"
         android:textSize="18sp"
         android:textStyle="bold"
         android:textColor="#1F2937"
@@ -41,6 +41,53 @@
             android:text="目标设备：未选择 | 配对状态：- | MTU：-"
             android:textSize="12sp"
             android:textColor="#4B5563"
+            android:paddingTop="4dp" />
+
+        <TextView
+            android:id="@+id/tvKeepAliveStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="前台服务：未运行 | 电池白名单：未开启"
+            android:textSize="12sp"
+            android:textColor="#374151"
+            android:paddingTop="6dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingTop="6dp">
+
+            <Button
+                android:id="@+id/btnBatteryWhitelist"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:minHeight="0dp"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="0dp"
+                android:text="省电无限制"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnAutoStart"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
+                android:minHeight="0dp"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="0dp"
+                android:text="自启动设置"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="防清理建议：多任务长按锁卡，或在「手机管家→设置→加速优化→锁定任务」中勾选本应用"
+            android:textSize="11sp"
+            android:textColor="#6B7280"
             android:paddingTop="4dp" />
     </LinearLayout>
 

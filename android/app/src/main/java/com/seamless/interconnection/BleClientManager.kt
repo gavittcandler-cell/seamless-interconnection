@@ -63,6 +63,8 @@ class BleClientManager(
     private var userInitiatedDisconnect = false
     private var isAutoReconnecting = false
     private var pendingReconnectRunnable: Runnable? = null
+    private var queuedSendText: String? = null
+    private var queuedSendTimeoutRunnable: Runnable? = null
 
     private val bondReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -250,6 +252,7 @@ class BleClientManager(
                     saveLastBonded(g.device)
                     log("Notify 订阅成功 (0x2902)，双向文本通道已就绪！")
                     notifyState("已就绪（可双向收发）", g.device)
+                    flushQueuedSendIfAny()
                 } else {
                     log("Notify 订阅失败: status=$status（若需配对，请等待系统弹窗）")
                     notifyState("订阅失败 (status=$status)", g.device)
@@ -407,6 +410,100 @@ class BleClientManager(
         return true
     }
 
+    /**
+     * 静默自动建连（幂等）：供保活服务启动后调用。
+     * 若通道已就绪或已有活跃/挂起中的 GATT 对象，则不做任何打断；
+     * 否则查找系统已配对列表中的历史目标设备，以 autoConnect=true 挂起静默建连。
+     */
+    fun reconnectLastBondedSilent(): Boolean {
+        if (isChannelReady || gatt != null) {
+            return true
+        }
+        val btAdapter = adapter
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            log("[静默建连] 蓝牙未开启，跳过自动建连")
+            return false
+        }
+        val matched = findLastBondedDevice(btAdapter)
+        if (matched == null) {
+            log("[静默建连] 未找到历史已配对目标设备，等待用户首次配对")
+            return false
+        }
+        currentDevice = matched
+        log("[静默建连] 命中已配对设备: ${matched.name ?: "(未命名)"} (${matched.address})，挂起 autoConnect=true 静默建连")
+        connectGattInternal(matched, autoConnect = true)
+        return true
+    }
+
+    /**
+     * 串行建连并投送：
+     * - 通道已就绪：直接发送；
+     * - 通道未就绪：暂存待发文本并立即直连 (autoConnect=false)，通道就绪后自动补发；
+     *   若超时仍未就绪，回调 STATUS_CONNECT_TIMEOUT 并退回后台 autoConnect=true 等待。
+     * @return true 表示已受理（结果将通过 onMessageSent 异步回调）；false 表示前置条件不满足（蓝牙未开或无绑定设备）
+     */
+    fun sendTextOrConnectAndSend(text: String, connectTimeoutMs: Long = 5000L): Boolean {
+        if (isChannelReady && gatt != null && textCharacteristic != null) {
+            return sendText(text)
+        }
+        val btAdapter = adapter
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            log("[串行投送] 蓝牙未开启，无法建连投送")
+            return false
+        }
+        val matched = findLastBondedDevice(btAdapter)
+        if (matched == null) {
+            log("[串行投送] 未找到历史已配对电脑，请先在主界面配对")
+            return false
+        }
+        cancelQueuedSend()
+        queuedSendText = text
+        currentDevice = matched
+        val payloadBytes = text.toByteArray(Charsets.UTF_8).size
+        val timeoutTask = Runnable {
+            val expired = queuedSendText ?: return@Runnable
+            queuedSendText = null
+            queuedSendTimeoutRunnable = null
+            log("[串行投送] 直连超时 (${connectTimeoutMs}ms)，放弃本次投送并退回后台 autoConnect=true")
+            mainHandler.post { listener.onMessageSent(expired, payloadBytes, false, STATUS_CONNECT_TIMEOUT) }
+            if (!isChannelReady && !userInitiatedDisconnect && adapter?.isEnabled == true) {
+                connectGattInternal(matched, autoConnect = true)
+            }
+        }
+        queuedSendTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, connectTimeoutMs)
+
+        log("[串行投送] 通道未就绪，暂存剪贴板 ($payloadBytes B) 并发起立即直连 (autoConnect=false)...")
+        connectGattInternal(matched, autoConnect = false)
+        return true
+    }
+
+    private fun findLastBondedDevice(btAdapter: BluetoothAdapter): BluetoothDevice? {
+        val lastAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
+        val lastName = prefs.getString(BleConstants.KEY_LAST_NAME, null)
+        val bonded = btAdapter.bondedDevices?.toList().orEmpty()
+        return bonded.firstOrNull { lastAddr != null && it.address.equals(lastAddr, ignoreCase = true) }
+            ?: bonded.firstOrNull { lastName != null && it.name == lastName }
+            ?: currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+    }
+
+    private fun flushQueuedSendIfAny() {
+        val pending = queuedSendText ?: return
+        cancelQueuedSend()
+        val byteLen = pending.toByteArray(Charsets.UTF_8).size
+        log("[串行投送] 通道已就绪，自动补发暂存剪贴板 ($byteLen B)...")
+        val ok = sendText(pending)
+        if (!ok) {
+            mainHandler.post { listener.onMessageSent(pending, byteLen, false, -1) }
+        }
+    }
+
+    private fun cancelQueuedSend() {
+        queuedSendTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        queuedSendTimeoutRunnable = null
+        queuedSendText = null
+    }
+
     fun sendText(text: String): Boolean {
         val g = gatt
         val ch = textCharacteristic
@@ -444,6 +541,7 @@ class BleClientManager(
     fun disconnect() {
         stopScan()
         cancelPendingReconnect()
+        cancelQueuedSend()
         userInitiatedDisconnect = true
         pendingBondDevice = null
         val wasAutoWaiting = isAutoReconnecting
@@ -526,6 +624,7 @@ class BleClientManager(
             log("未找到 CCCD (0x2902)，跳过订阅写入，通道标记为就绪")
             isChannelReady = true
             notifyState("已就绪（可双向收发）", g.device)
+            flushQueuedSendIfAny()
             return
         }
         val ok = writeDescriptorCompat(g, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
@@ -533,6 +632,7 @@ class BleClientManager(
             log("写入 CCCD 失败，尝试继续使用写通道")
             isChannelReady = true
             notifyState("已就绪（Notify 订阅异常）", g.device)
+            flushQueuedSendIfAny()
         }
     }
 
@@ -605,6 +705,8 @@ class BleClientManager(
     }
 
     companion object {
+        const val STATUS_CONNECT_TIMEOUT = -100
+
         fun bondStateName(state: Int?): String = when (state) {
             BluetoothDevice.BOND_BONDED -> "已配对(BONDED)"
             BluetoothDevice.BOND_BONDING -> "配对中(BONDING)"

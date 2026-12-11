@@ -1,12 +1,19 @@
 package com.seamless.interconnection
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -24,6 +31,9 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private lateinit var bleManager: BleClientManager
     private lateinit var tvStatus: TextView
     private lateinit var tvDeviceInfo: TextView
+    private lateinit var tvKeepAliveStatus: TextView
+    private lateinit var btnBatteryWhitelist: Button
+    private lateinit var btnAutoStart: Button
     private lateinit var btnScan: Button
     private lateinit var btnReconnect: Button
     private lateinit var btnDisconnect: Button
@@ -39,6 +49,14 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private lateinit var deviceAdapter: ArrayAdapter<String>
     private var isScanningUi = false
     private var pendingAction: (() -> Unit)? = null
+    private val bgFinishHandler = Handler(Looper.getMainLooper())
+    private val bgFinishRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            app.recordLog("[主界面] 退居后台满 30 秒，自动销毁并移除多任务卡片")
+            Log.i(TAG, "MainActivity background timeout (30s), calling finishAndRemoveTask()")
+            finishAndRemoveTask()
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -46,6 +64,8 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         val allGranted = result.values.all { it }
         if (allGranted) {
             app.recordLog("蓝牙权限已授予")
+            BleKeepAliveService.startIfPermitted(this, "主界面授权完成")
+            refreshKeepAliveStatus()
             pendingAction?.invoke()
         } else {
             app.recordLog("权限被拒绝：$result")
@@ -73,6 +93,9 @@ class MainActivity : AppCompatActivity(), BleClientListener {
 
         tvStatus = findViewById(R.id.tvStatus)
         tvDeviceInfo = findViewById(R.id.tvDeviceInfo)
+        tvKeepAliveStatus = findViewById(R.id.tvKeepAliveStatus)
+        btnBatteryWhitelist = findViewById(R.id.btnBatteryWhitelist)
+        btnAutoStart = findViewById(R.id.btnAutoStart)
         btnScan = findViewById(R.id.btnScan)
         btnReconnect = findViewById(R.id.btnReconnect)
         btnDisconnect = findViewById(R.id.btnDisconnect)
@@ -148,6 +171,14 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             requestAddQuickSettingsTile()
         }
 
+        btnBatteryWhitelist.setOnClickListener {
+            openPowerSaverOrBatteryWhitelist()
+        }
+
+        btnAutoStart.setOnClickListener {
+            openHyperOsAutoStartSettings()
+        }
+
         tvClearLog.setOnClickListener {
             app.clearLogs()
             tvLog.text = ""
@@ -155,6 +186,24 @@ class MainActivity : AppCompatActivity(), BleClientListener {
 
         restoreUiSnapshot()
         requestNotificationPermissionOnceIfNeeded()
+        handleIntentPermissionRequest(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntentPermissionRequest(intent)
+    }
+
+    private fun handleIntentPermissionRequest(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_BLE_PERMISSION, false) == true) {
+            intent.removeExtra(EXTRA_REQUEST_BLE_PERMISSION)
+            app.recordLog("[主界面] 收到磁贴跳转，自动引导蓝牙权限授权")
+            runWithBlePermissions {
+                BleKeepAliveService.startIfPermitted(this, "磁贴跳转授权")
+                refreshKeepAliveStatus()
+            }
+        }
     }
 
     private fun requestNotificationPermissionOnceIfNeeded() {
@@ -173,13 +222,102 @@ class MainActivity : AppCompatActivity(), BleClientListener {
 
     override fun onStart() {
         super.onStart()
+        bgFinishHandler.removeCallbacks(bgFinishRunnable)
         app.attachUiListener(this)
         restoreUiSnapshot()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (BleKeepAliveService.hasBluetoothConnectPermission(this)) {
+            BleKeepAliveService.startIfPermitted(this, "主界面onResume")
+        }
+        refreshKeepAliveStatus()
+    }
+
     override fun onStop() {
         app.attachUiListener(null)
+        if (!isFinishing && !isChangingConfigurations) {
+            bgFinishHandler.removeCallbacks(bgFinishRunnable)
+            bgFinishHandler.postDelayed(bgFinishRunnable, AUTO_FINISH_BG_DELAY_MS)
+        }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        bgFinishHandler.removeCallbacks(bgFinishRunnable)
+        super.onDestroy()
+    }
+
+    private fun refreshKeepAliveStatus() {
+        val fgsText = if (BleKeepAliveService.isRunning) "运行中" else "未运行"
+        val batteryOk = BleKeepAliveService.isIgnoringBatteryOptimizations(this)
+        val batteryText = if (batteryOk) "已开启" else "未开启"
+        tvKeepAliveStatus.text = "前台服务：$fgsText | 电池白名单：$batteryText"
+        btnBatteryWhitelist.text = if (batteryOk) "省电策略(已开)" else "省电无限制"
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openPowerSaverOrBatteryWhitelist() {
+        // 优先尝试直达 HyperOS 本应用「省电策略」页面（选择“无限制”一步打通白名单与防冻结）
+        val hyperOsPowerIntent = Intent().apply {
+            component = ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+            )
+            putExtra("package_name", packageName)
+            putExtra("package_label", getString(R.string.app_name))
+        }
+        try {
+            app.recordLog("[保活引导] 跳转 HyperOS 省电策略页，请选择「无限制」")
+            startActivity(hyperOsPowerIntent)
+            return
+        } catch (_: Exception) {
+            // 非小米/HyperOS 或目标页不可用，降级走 Android 标准电池优化白名单
+        }
+
+        if (BleKeepAliveService.isIgnoringBatteryOptimizations(this)) {
+            Toast.makeText(this, "已加入系统电池优化白名单", Toast.LENGTH_SHORT).show()
+            refreshKeepAliveStatus()
+            return
+        }
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            app.recordLog("[保活引导] 拉起系统电池优化白名单申请")
+            startActivity(intent)
+        } catch (e: Exception) {
+            app.recordLog("[保活引导] 电池白名单直接申请失败(${e.message})，跳转应用详情页")
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openHyperOsAutoStartSettings() {
+        val autoStartIntent = Intent().apply {
+            component = ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            )
+        }
+        try {
+            app.recordLog("[保活引导] 跳转 HyperOS 自启动管理页，请开启本应用自启动")
+            startActivity(autoStartIntent)
+        } catch (e: Exception) {
+            app.recordLog("[保活引导] 跳转自启动页失败(${e.message})，降级跳转应用详情页")
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "请手动前往系统设置开启省电无限制与自启动", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun restoreUiSnapshot() {
@@ -284,6 +422,9 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     companion object {
+        private const val TAG = "MainActivity"
+        private const val AUTO_FINISH_BG_DELAY_MS = 30_000L
+        const val EXTRA_REQUEST_BLE_PERMISSION = "extra_request_ble_permission"
         private const val KEY_ASKED_NOTIFICATION = "asked_notification_permission"
     }
 }

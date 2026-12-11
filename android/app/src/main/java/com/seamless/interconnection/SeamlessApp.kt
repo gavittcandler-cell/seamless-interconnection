@@ -96,6 +96,8 @@ class SeamlessApp : Application(), BleClientListener {
         val preview = if (text.length > 20) text.take(20) + "…" else text
         val toastText = if (success) {
             "投送成功: $preview"
+        } else if (status == BleClientManager.STATUS_CONNECT_TIMEOUT) {
+            "连接电脑超时，请检查电脑端服务"
         } else {
             "投送失败 (status=$status)，请检查电脑端服务"
         }
