@@ -23,6 +23,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity(), BleClientListener {
@@ -69,7 +70,17 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             pendingAction?.invoke()
         } else {
             app.recordLog("权限被拒绝：$result")
-            Toast.makeText(this, "需要蓝牙权限才能扫描和连接设备", Toast.LENGTH_SHORT).show()
+            val denied = result.filterValues { !it }.keys
+            val permanentlyDenied = denied.any {
+                !ActivityCompat.shouldShowRequestPermissionRationale(this, it)
+            }
+            if (permanentlyDenied) {
+                app.recordLog("蓝牙权限已被系统禁止弹窗，跳转应用详情页引导开启「附近设备」")
+                Toast.makeText(this, "请在权限管理中开启「附近设备」权限", Toast.LENGTH_LONG).show()
+                openAppDetailsSettings()
+            } else {
+                Toast.makeText(this, "需要蓝牙权限才能扫描和连接设备", Toast.LENGTH_SHORT).show()
+            }
         }
         pendingAction = null
     }
