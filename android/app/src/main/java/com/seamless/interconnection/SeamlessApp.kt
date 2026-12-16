@@ -56,6 +56,7 @@ class SeamlessApp : Application(), BleClientListener {
 
     fun recordLog(message: String) {
         val line = "[${timeFormat.format(Date())}] $message"
+        Log.i("SeamlessBLE", message)
         synchronized(logHistory) {
             logHistory.addLast(line)
             while (logHistory.size > 200) {
@@ -98,6 +99,8 @@ class SeamlessApp : Application(), BleClientListener {
             "投送成功: $preview"
         } else if (status == BleClientManager.STATUS_CONNECT_TIMEOUT) {
             "连接电脑超时，请检查电脑端服务"
+        } else if (status == BleClientManager.STATUS_BLUETOOTH_OFF) {
+            "蓝牙已关闭，投送已取消"
         } else {
             "投送失败 (status=$status)，请检查电脑端服务"
         }
