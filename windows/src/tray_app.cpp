@@ -1,0 +1,590 @@
+#include "tray_app.h"
+#include "utf8_util.h"
+
+#include <dbt.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace seamless {
+
+namespace {
+
+constexpr const wchar_t* kWindowClassName = L"SeamlessInterconnectionTrayWindow";
+constexpr UINT kTrayIconId = 1;
+
+constexpr UINT WM_APP_TRAY = WM_APP + 1;
+constexpr UINT WM_APP_STATUS_UPDATE = WM_APP + 2;
+constexpr UINT WM_APP_CLIPBOARD_WRITE = WM_APP + 3;
+
+constexpr UINT_PTR kTimerWakeDebounce = 1001;
+
+// 固定 7 项托盘右键菜单命令 ID
+constexpr UINT IDM_STATUS = 2001;
+constexpr UINT IDM_TOGGLE_NOTIFY = 2002;
+constexpr UINT IDM_TOGGLE_AUTOSTART = 2003;
+constexpr UINT IDM_RESTART_BLE = 2004;
+constexpr UINT IDM_RESET_BLUETOOTH = 2005;
+constexpr UINT IDM_OPEN_LOG = 2006;
+constexpr UINT IDM_EXIT = 2007;
+
+struct ClipboardDispatchPayload {
+    std::wstring text;
+    size_t rawBytes = 0;
+    bool success = false;
+};
+
+// 在内存中生成 32x32 带透明背景的圆角纯色图标（带白色内框与双向传输条纹），零外部 .ico 文件依赖。
+HICON CreateBadgeIcon(BYTE r, BYTE g, BYTE b) {
+    constexpr int kSize = 32;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = kSize;
+    bi.bV5Height = -kSize;  // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HDC screenDc = GetDC(nullptr);
+    HBITMAP colorBmp = CreateDIBSection(
+        screenDc,
+        reinterpret_cast<BITMAPINFO*>(&bi),
+        DIB_RGB_COLORS,
+        &bits,
+        nullptr,
+        0);
+    ReleaseDC(nullptr, screenDc);
+    if (!colorBmp || !bits) {
+        if (colorBmp) DeleteObject(colorBmp);
+        return LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    auto* pixels = static_cast<uint32_t*>(bits);
+    std::memset(pixels, 0, kSize * kSize * sizeof(uint32_t));
+
+    const float cx = (kSize - 1) * 0.5f;
+    const float cy = (kSize - 1) * 0.5f;
+    const float radius = 14.0f;
+
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const float dx = x - cx;
+            const float dy = y - cy;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist <= radius) {
+                BYTE pr = r, pg = g, pb = b, pa = 255;
+                // 中心画简洁白色剪贴板图形
+                const bool inBoard = (x >= 10 && x <= 21 && y >= 9 && y <= 23);
+                const bool inClip = (x >= 13 && x <= 18 && y >= 7 && y <= 10);
+                const bool inInner = (x >= 12 && x <= 19 && y >= 12 && y <= 21);
+                const bool inLine1 = (x >= 13 && x <= 18 && y == 15);
+                const bool inLine2 = (x >= 13 && x <= 17 && y == 18);
+                if (inClip || (inBoard && !inInner) || inLine1 || inLine2) {
+                    pr = 255;
+                    pg = 255;
+                    pb = 255;
+                }
+                // 边缘轻微抗锯齿
+                if (dist > radius - 1.0f) {
+                    const float alphaF = (radius - dist) * 255.0f;
+                    pa = static_cast<BYTE>(std::clamp(alphaF, 0.0f, 255.0f));
+                }
+                pixels[y * kSize + x] =
+                    (static_cast<uint32_t>(pa) << 24) |
+                    (static_cast<uint32_t>(pr) << 16) |
+                    (static_cast<uint32_t>(pg) << 8) |
+                    static_cast<uint32_t>(pb);
+            }
+        }
+    }
+
+    HBITMAP maskBmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = colorBmp;
+    ii.hbmMask = maskBmp;
+    HICON icon = CreateIconIndirect(&ii);
+
+    DeleteObject(colorBmp);
+    if (maskBmp) DeleteObject(maskBmp);
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+void CopyWideTruncated(wchar_t* dst, size_t dstCount, const std::wstring& src) {
+    if (dstCount == 0) return;
+    const size_t maxCopy = dstCount - 1;
+    const size_t len = (src.size() < maxCopy) ? src.size() : maxCopy;
+    if (len > 0) {
+        std::wmemcpy(dst, src.data(), len);
+    }
+    dst[len] = L'\0';
+}
+
+}  // namespace
+
+TrayApp::TrayApp(
+    HINSTANCE hInstance,
+    RollingLogger& logger,
+    ConfigStore& configStore,
+    AutostartManager& autostartManager,
+    ClipboardWriter& clipboardWriter,
+    RecoveryGuard& recoveryGuard)
+    : hInstance_(hInstance),
+      logger_(logger),
+      configStore_(configStore),
+      autostartManager_(autostartManager),
+      clipboardWriter_(clipboardWriter),
+      recoveryGuard_(recoveryGuard) {}
+
+TrayApp::~TrayApp() {
+    RemoveTrayIcon();
+    DestroyTrayIcons();
+}
+
+int TrayApp::Run() {
+    config_ = configStore_.Load();
+    bool autostartPathUpdated = false;
+    const std::wstring currentExePath = AutostartManager::GetCurrentExecutablePath();
+    if (!autostartManager_.SyncPathIfEnabled(currentExePath, &autostartPathUpdated)) {
+        logger_.Warn("[开机自启] 检测到程序路径变化，自动更新注册表自启路径失败");
+    } else if (autostartPathUpdated) {
+        logger_.Info("[开机自启] 检测到程序路径变化，已自动更新注册表自启路径为: " + WideToUtf8(currentExePath));
+    }
+
+    logger_.Info(
+        std::string("应用配置已加载: notify_on_clipboard=") +
+        (config_.notifyOnClipboard ? "1" : "0") +
+        ", autostart=" + (autostartManager_.IsEnabled() ? "1" : "0"));
+
+    CreateTrayIcons();
+    wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = &TrayApp::WndProcStatic;
+    wc.hInstance = hInstance_;
+    wc.lpszClassName = kWindowClassName;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        logger_.Error("RegisterClassExW 失败, err=" + std::to_string(GetLastError()));
+        return 1;
+    }
+
+    // 必须使用真实顶层隐藏窗口（非 HWND_MESSAGE），才能接收 WM_POWERBROADCAST 与 TaskbarCreated
+    hwnd_ = CreateWindowExW(
+        0,
+        kWindowClassName,
+        L"SeamlessInterconnectionHidden",
+        WS_OVERLAPPED,
+        0,
+        0,
+        0,
+        0,
+        nullptr,
+        nullptr,
+        hInstance_,
+        this);
+    if (!hwnd_) {
+        logger_.Error("CreateWindowExW 失败, err=" + std::to_string(GetLastError()));
+        return 1;
+    }
+
+    // 注册现代待机 (Modern Standby) 与 S3 睡眠唤醒通知
+    powerNotify_ = RegisterSuspendResumeNotification(hwnd_, DEVICE_NOTIFY_WINDOW_HANDLE);
+    if (powerNotify_) {
+        logger_.Info("已注册系统睡眠/现代待机唤醒监听 (RegisterSuspendResumeNotification)");
+    } else {
+        logger_.Warn("RegisterSuspendResumeNotification 失败, err=" + std::to_string(GetLastError()));
+    }
+
+    AddTrayIcon();
+
+    BleServerCallbacks callbacks;
+    callbacks.onTextWritten = [this](const std::vector<uint8_t>& rawUtf8) {
+        return HandleClipboardWriteFromBle(rawUtf8);
+    };
+    callbacks.onStatusChanged = [this](const BleStatusSnapshot& status) {
+        HandleStatusUpdateFromBle(status);
+    };
+    bleServer_ = std::make_unique<BleGattServer>(logger_, recoveryGuard_, std::move(callbacks));
+    bleServer_->Start();
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    shuttingDown_.store(true);
+    if (bleServer_) {
+        bleServer_->Stop();
+        bleServer_.reset();
+    }
+    RemoveTrayIcon();
+    DestroyTrayIcons();
+    return static_cast<int>(msg.wParam);
+}
+
+LRESULT CALLBACK TrayApp::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    TrayApp* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<TrayApp*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->hwnd_ = hwnd;
+    } else {
+        self = reinterpret_cast<TrayApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) {
+        return self->HandleMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (wmTaskbarCreated_ != 0 && msg == wmTaskbarCreated_) {
+        logger_.Info("检测到资源管理器重建任务栏 (TaskbarCreated)，重新添加托盘图标");
+        trayAdded_ = false;
+        AddTrayIcon();
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_APP_TRAY:
+            if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+                ShowContextMenu();
+            }
+            return 0;
+
+        case WM_APP_STATUS_UPDATE:
+            UpdateTrayIconAndTooltip();
+            return 0;
+
+        case WM_APP_CLIPBOARD_WRITE: {
+            auto* payload = reinterpret_cast<ClipboardDispatchPayload*>(lParam);
+            if (!payload) return 0;
+            const auto res = clipboardWriter_.WriteUnicodeText(hwnd_, payload->text);
+            payload->success = res.success;
+            if (res.success) {
+                const std::wstring preview = BuildNotificationPreview(payload->text, 40);
+                logger_.Info(
+                    "[手机 -> 电脑] 已写入剪贴板 (" + std::to_string(payload->rawBytes) +
+                    " B, 尝试=" + std::to_string(res.attemptsUsed) + " 次): " +
+                    WideToUtf8(preview));
+                if (config_.notifyOnClipboard) {
+                    const std::wstring body =
+                        preview + L" (" + std::to_wstring(payload->rawBytes) + L" B)";
+                    ShowTrayNotification(L"已收到手机剪贴板", body);
+                }
+            } else {
+                logger_.Error(
+                    "[手机 -> 电脑] 写入剪贴板失败 (" + std::to_string(payload->rawBytes) +
+                    " B, 重试 " + std::to_string(res.attemptsUsed) +
+                    " 次均失败, lastError=" + std::to_string(res.lastError) + ")");
+            }
+            return 1;
+        }
+
+        case WM_COMMAND:
+            OnCommand(LOWORD(wParam));
+            return 0;
+
+        case WM_POWERBROADCAST:
+            OnPowerBroadcast(wParam);
+            return TRUE;
+
+        case WM_TIMER:
+            if (wParam == kTimerWakeDebounce) {
+                KillTimer(hwnd_, kTimerWakeDebounce);
+                if (recoveryGuard_.ConsumeWakeIfDue(GetTickCount64())) {
+                    logger_.Info("[睡眠唤醒] 防抖窗口已到，触发重建 GATT 服务与重启广播（不触碰蓝牙总开关）");
+                    if (bleServer_) {
+                        bleServer_->RequestRestartService("系统睡眠/现代待机唤醒");
+                    }
+                }
+            }
+            return 0;
+
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVNODES_CHANGED && bleServer_) {
+                bleServer_->NotifyDeviceChange();
+            }
+            return TRUE;
+
+        case WM_CLOSE:
+            shuttingDown_.store(true);
+            DestroyWindow(hwnd_);
+            return 0;
+
+        case WM_DESTROY:
+            KillTimer(hwnd_, kTimerWakeDebounce);
+            if (powerNotify_) {
+                UnregisterSuspendResumeNotification(powerNotify_);
+                powerNotify_ = nullptr;
+            }
+            RemoveTrayIcon();
+            PostQuitMessage(0);
+            return 0;
+
+        default:
+            return DefWindowProcW(hwnd_, msg, wParam, lParam);
+    }
+}
+
+void TrayApp::CreateTrayIcons() {
+    iconGreen_ = CreateBadgeIcon(0x2E, 0xA0, 0x43);  // 已连接：绿色
+    iconBlue_ = CreateBadgeIcon(0x09, 0x69, 0xDA);   // 广播等待/处理中：蓝色
+    iconGray_ = CreateBadgeIcon(0x6E, 0x77, 0x81);   // 蓝牙未开/异常：灰色
+}
+
+void TrayApp::DestroyTrayIcons() {
+    if (iconGreen_) { DestroyIcon(iconGreen_); iconGreen_ = nullptr; }
+    if (iconBlue_) { DestroyIcon(iconBlue_); iconBlue_ = nullptr; }
+    if (iconGray_) { DestroyIcon(iconGray_); iconGray_ = nullptr; }
+}
+
+HICON TrayApp::IconForStatus(BleStatusKind kind) const {
+    switch (kind) {
+        case BleStatusKind::Connected:
+            return iconGreen_;
+        case BleStatusKind::BluetoothOff:
+        case BleStatusKind::NoAdapter:
+        case BleStatusKind::Error:
+            return iconGray_;
+        default:
+            return iconBlue_;
+    }
+}
+
+bool TrayApp::AddTrayIcon() {
+    if (!hwnd_ || trayAdded_) {
+        return trayAdded_;
+    }
+    BleStatusSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        snap = currentStatus_;
+    }
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = IconForStatus(snap.kind);
+    CopyWideTruncated(nid.szTip, ARRAYSIZE(nid.szTip), L"无感互联 - " + snap.displayText);
+
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        trayAdded_ = true;
+        // 切到 VERSION_4 后再补发一次带 NIF_SHOWTIP 的修改，确保悬停提示立即生效
+        UpdateTrayIconAndTooltip();
+        return true;
+    }
+    logger_.Warn("Shell_NotifyIconW(NIM_ADD) 失败");
+    return false;
+}
+
+void TrayApp::RemoveTrayIcon() {
+    if (!trayAdded_ || !hwnd_) {
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    trayAdded_ = false;
+}
+
+void TrayApp::UpdateTrayIconAndTooltip() {
+    if (!hwnd_) return;
+    if (!trayAdded_) {
+        AddTrayIcon();
+        return;
+    }
+    BleStatusSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        snap = currentStatus_;
+    }
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid.hIcon = IconForStatus(snap.kind);
+    CopyWideTruncated(nid.szTip, ARRAYSIZE(nid.szTip), L"无感互联 - " + snap.displayText);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void TrayApp::ShowTrayNotification(const std::wstring& title, const std::wstring& body) {
+    if (!trayAdded_ || !hwnd_) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    CopyWideTruncated(nid.szInfoTitle, ARRAYSIZE(nid.szInfoTitle), title);
+    CopyWideTruncated(nid.szInfo, ARRAYSIZE(nid.szInfo), body);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void TrayApp::ShowContextMenu() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    BleStatusSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        snap = currentStatus_;
+    }
+    const bool autostartOn = autostartManager_.IsEnabled();
+
+    // 严格固定 7 项菜单，无隐藏选项
+    const std::wstring statusLabel = L"状态：" + snap.displayText;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, statusLabel.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        menu,
+        MF_STRING | (config_.notifyOnClipboard ? MF_CHECKED : MF_UNCHECKED),
+        IDM_TOGGLE_NOTIFY,
+        L"收到剪贴板时弹通知");
+    AppendMenuW(
+        menu,
+        MF_STRING | (autostartOn ? MF_CHECKED : MF_UNCHECKED),
+        IDM_TOGGLE_AUTOSTART,
+        L"开机自启动");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_RESTART_BLE, L"重启 BLE 服务");
+    AppendMenuW(menu, MF_STRING, IDM_RESET_BLUETOOTH, L"重置电脑蓝牙");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, L"打开日志");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd_);
+    TrackPopupMenuEx(
+        menu,
+        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+        pt.x,
+        pt.y,
+        hwnd_,
+        nullptr);
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+void TrayApp::OnCommand(UINT cmdId) {
+    switch (cmdId) {
+        case IDM_TOGGLE_NOTIFY: {
+            config_.notifyOnClipboard = !config_.notifyOnClipboard;
+            const bool saved = configStore_.Save(config_);
+            logger_.Info(
+                std::string("[托盘菜单] 切换通知开关 -> ") +
+                (config_.notifyOnClipboard ? "开启" : "关闭") +
+                (saved ? " (已保存)" : " (保存失败)"));
+            break;
+        }
+        case IDM_TOGGLE_AUTOSTART: {
+            const bool target = !autostartManager_.IsEnabled();
+            const std::wstring exePath = AutostartManager::GetCurrentExecutablePath();
+            const bool ok = autostartManager_.SetEnabled(target, exePath);
+            logger_.Info(
+                std::string("[托盘菜单] 切换开机自启动 -> ") +
+                (target ? "开启" : "关闭") +
+                (ok ? " (成功)" : " (失败)"));
+            break;
+        }
+        case IDM_RESTART_BLE:
+            logger_.Info("[托盘菜单] 用户点击「重启 BLE 服务」");
+            if (bleServer_) {
+                bleServer_->RequestRestartService("托盘手动重启 BLE 服务");
+            }
+            break;
+
+        case IDM_RESET_BLUETOOTH:
+            logger_.Info("[托盘菜单] 用户点击「重置电脑蓝牙」");
+            if (bleServer_) {
+                bleServer_->RequestResetBluetoothRadio();
+            }
+            break;
+
+        case IDM_OPEN_LOG: {
+            logger_.Info("[托盘菜单] 用户点击「打开日志」");
+            const auto logPath = logger_.LogFilePath();
+            ShellExecuteW(hwnd_, L"open", logPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+        case IDM_EXIT:
+            logger_.Info("[托盘菜单] 用户点击「退出」");
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            break;
+
+        default:
+            break;
+    }
+}
+
+void TrayApp::OnPowerBroadcast(WPARAM powerEvent) {
+    if (powerEvent == PBT_APMSUSPEND) {
+        logger_.Info("[电源事件] 系统即将进入睡眠/现代待机 (PBT_APMSUSPEND)");
+        return;
+    }
+    if (powerEvent == PBT_APMRESUMEAUTOMATIC || powerEvent == PBT_APMRESUMESUSPEND) {
+        const char* name =
+            (powerEvent == PBT_APMRESUMEAUTOMATIC) ? "PBT_APMRESUMEAUTOMATIC" : "PBT_APMRESUMESUSPEND";
+        const uint64_t delayMs = recoveryGuard_.RecordWakeSignal(GetTickCount64());
+        logger_.Info(
+            std::string("[电源事件] 收到系统唤醒 (") + name + ")，" +
+            std::to_string(delayMs) + "ms 后重建 GATT 服务与广播");
+        SetTimer(hwnd_, kTimerWakeDebounce, static_cast<UINT>(delayMs), nullptr);
+    }
+}
+
+bool TrayApp::HandleClipboardWriteFromBle(const std::vector<uint8_t>& rawUtf8) {
+    if (shuttingDown_.load() || !hwnd_) {
+        return false;
+    }
+    ClipboardDispatchPayload payload;
+    payload.text = Utf8BytesToWide(rawUtf8.data(), rawUtf8.size());
+    payload.rawBytes = rawUtf8.size();
+
+    DWORD_PTR msgResult = 0;
+    const LRESULT sent = SendMessageTimeoutW(
+        hwnd_,
+        WM_APP_CLIPBOARD_WRITE,
+        0,
+        reinterpret_cast<LPARAM>(&payload),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        1500,
+        &msgResult);
+    if (sent == 0) {
+        logger_.Error("投递剪贴板写入到主线程超时或失败, err=" + std::to_string(GetLastError()));
+        return false;
+    }
+    return payload.success;
+}
+
+void TrayApp::HandleStatusUpdateFromBle(const BleStatusSnapshot& status) {
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        currentStatus_ = status;
+    }
+    if (!shuttingDown_.load() && hwnd_) {
+        PostMessageW(hwnd_, WM_APP_STATUS_UPDATE, 0, 0);
+    }
+}
+
+}  // namespace seamless
