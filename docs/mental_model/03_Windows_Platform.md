@@ -7,3 +7,7 @@ Modern Standby（现代待机）：Windows 11 默认的低功耗睡眠/待机模
 Windows runtime：系统接口层，windows端进程创建BLE GATT服务、控制蓝牙开关、监听蓝牙状态。类似Android 的java api framework层的系统蓝牙接口
 系统托盘：Windows 任务栏右下角的小图标区域，常驻无窗口软件用来展示状态和提供右键菜单的常规入口。
 
+BLE 配对通知：Windows 11 是否弹出蓝牙配对确认通知，仅取决于「更多蓝牙设置→ 当新的蓝牙设备要连接时通知我」（`HKCU\Software\Microsoft\BluetoothAuthenticationAgent\AcceptIncomingRequests`）。
+该项关闭时，系统认证代理不接管入站配对也不投递配对通知，底层将本机 BLE 交互能力降级为无输入无输出（`LocalEvaldIoCapLE=3`）并在超时后拒绝认证；
+应用在普通用户态可直接读取该 `HKCU` 注册表项以检测开关状态，但直接改写为 `1` 不会被运行中的认证代理热加载，需经由 `bthprops.cpl` 界面勾选确认才可立即生效（无需管理员权限）。
+
