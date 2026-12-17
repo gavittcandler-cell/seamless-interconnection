@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 
 data class DiscoveredDevice(
     val device: BluetoothDevice,
@@ -49,6 +50,8 @@ class BleClientManager(
     private val prefs = context.getSharedPreferences(BleConstants.PREFS_NAME, Context.MODE_PRIVATE)
 
     private val discoveredMap = LinkedHashMap<String, DiscoveredDevice>()
+    private val discoveredLastSeenMs = HashMap<String, Long>()
+    private var scanPruneRunnable: Runnable? = null
     private var isScanning = false
     private var gatt: BluetoothGatt? = null
     private var textCharacteristic: BluetoothGattCharacteristic? = null
@@ -168,13 +171,26 @@ class BleClientManager(
                 }
                 BluetoothDevice.BOND_NONE -> {
                     if (prevState == BluetoothDevice.BOND_BONDED) {
-                        pendingBondDevice = null
-                        log("检测到目标设备已在系统层取消配对 (BOND_BONDED -> BOND_NONE)，清理连接与历史配对记录")
-                        clearLastBonded()
-                        failInFlightWriteIfAny(STATUS_UNBONDED)
-                        cancelQueuedSendAndNotify(STATUS_UNBONDED)
-                        closeGattSafely()
-                        notifyState("已取消配对，请重新配对", device)
+                        val isActiveTarget = gatt?.device?.address.equals(device.address, ignoreCase = true) ||
+                            currentDevice?.address.equals(device.address, ignoreCase = true) ||
+                            pendingBondDevice?.address.equals(device.address, ignoreCase = true)
+                        if (pendingBondDevice?.address.equals(device.address, ignoreCase = true)) {
+                            pendingBondDevice = null
+                        }
+                        log("检测到目标设备已在系统层取消配对 (BOND_BONDED -> BOND_NONE)，清理该设备记录: ${device.name ?: device.address}")
+                        removeSavedBondedRecord(device.address)
+                        if (isActiveTarget) {
+                            failInFlightWriteIfAny(STATUS_UNBONDED)
+                            cancelQueuedSendAndNotify(STATUS_UNBONDED)
+                            closeGattSafely()
+                            notifyState("已取消配对，请重新配对", device)
+                        } else {
+                            // 非当前连接设备被系统取消配对，不打断当前活跃连接，仅刷新 UI 列表
+                            notifyState(
+                                if (isChannelReady) "已就绪（可双向收发）" else "未连接",
+                                currentDevice,
+                            )
+                        }
                     } else if (prevState == BluetoothDevice.BOND_BONDING) {
                         pendingBondDevice = null
                         log("系统配对失败或被取消，关闭残留物理连接")
@@ -205,18 +221,28 @@ class BleClientManager(
                 bondState = device.bondState,
                 serviceDataHex = hex,
             )
-            val isNew = !discoveredMap.containsKey(device.address)
-            discoveredMap[device.address] = entry
-            if (isNew) {
-                log("发现目标设备: $name (${device.address}) | RSSI=${result.rssi} dBm | ${bondStateName(device.bondState)} | Data=$hex")
+            val seenAt = SystemClock.uptimeMillis()
+            val updateTask = Runnable {
+                if (!isScanning) return@Runnable
+                val isNew = !discoveredMap.containsKey(device.address)
+                discoveredMap[device.address] = entry
+                discoveredLastSeenMs[device.address] = seenAt
+                if (isNew) {
+                    log("发现目标设备: $name (${device.address}) | RSSI=${result.rssi} dBm | ${bondStateName(device.bondState)} | Data=$hex")
+                }
+                listener.onDevicesUpdated(discoveredMap.values.toList())
             }
-            mainHandler.post { listener.onDevicesUpdated(discoveredMap.values.toList()) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                updateTask.run()
+            } else {
+                mainHandler.post(updateTask)
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
+            cancelScanPrune()
             log("BLE 扫描失败, errorCode=$errorCode")
-            notifyState("扫描失败 ($errorCode)", currentDevice)
         }
     }
 
@@ -527,6 +553,74 @@ class BleClientManager(
 
     fun isBluetoothEnabled(): Boolean = adapter?.isEnabled == true
 
+    fun getSavedDevices(): List<SavedDevice> = SavedDeviceStore.loadAll(prefs)
+
+    fun isDeviceSaved(address: String): Boolean = SavedDeviceStore.contains(prefs, address)
+
+    fun getActiveSavedAddress(): String? = SavedDeviceStore.getActiveAddress(prefs)
+
+    /**
+     * 切换到应用已保存列表中的指定设备并建连：
+     * - 若该设备当前已就绪，保持连接不变；
+     * - 否则切换活跃目标并断开旧设备连接，向新设备发起建连/配对。
+     */
+    fun connectSavedDevice(address: String): Boolean {
+        val btAdapter = adapter
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            log("蓝牙未开启，无法切换并连接设备")
+            return false
+        }
+        val saved = SavedDeviceStore.loadAll(prefs)
+            .firstOrNull { it.address.equals(address, ignoreCase = true) }
+        if (isChannelReady() && gatt?.device?.address.equals(address, ignoreCase = true)) {
+            SavedDeviceStore.upsert(prefs, address, gatt?.device?.name ?: saved?.name, makeActive = true)
+            log("目标设备已就绪，无需重复连接: ${saved?.name ?: address}")
+            return true
+        }
+        val bonded = btAdapter.bondedDevices?.toList().orEmpty()
+        val matched = bonded.firstOrNull { it.address.equals(address, ignoreCase = true) }
+            ?: saved?.let { s -> bonded.firstOrNull { it.name == s.name } }
+            ?: try {
+                btAdapter.getRemoteDevice(address)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        if (matched == null) {
+            log("无法解析目标设备地址: $address")
+            return false
+        }
+        SavedDeviceStore.upsert(prefs, matched.address, matched.name ?: saved?.name, makeActive = true)
+        log("切换目标设备: ${matched.name ?: saved?.name ?: matched.address} (${matched.address})，发起连接...")
+        connectOrPair(matched)
+        return true
+    }
+
+    /**
+     * 仅从应用维护的「已配对设备」列表中移除记录（不影响 Android 系统蓝牙配对表）；
+     * 若移除的是当前活跃设备，同步断开其 GATT 连接。
+     */
+    fun removeSavedDevice(address: String) {
+        val wasActive = currentDevice?.address.equals(address, ignoreCase = true) ||
+            gatt?.device?.address.equals(address, ignoreCase = true)
+        SavedDeviceStore.remove(prefs, address)
+        log("已从应用已配对列表中移除设备: $address")
+        if (wasActive) {
+            stopScan()
+            cancelBtOnReconnect()
+            cancelQueuedSend()
+            userInitiatedDisconnect = true
+            pendingBondDevice = null
+            closeGattSafely()
+            currentDevice = null
+            notifyState("未连接", null)
+        } else {
+            notifyState(
+                if (isChannelReady) "已就绪（可双向收发）" else "未连接",
+                currentDevice,
+            )
+        }
+    }
+
     fun isChannelReady(): Boolean {
         val g = gatt ?: return false
         return isChannelReady && textCharacteristic != null && isPhysicallyConnected(g.device)
@@ -548,17 +642,19 @@ class BleClientManager(
             return
         }
         discoveredMap.clear()
+        discoveredLastSeenMs.clear()
         mainHandler.post { listener.onDevicesUpdated(emptyList()) }
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
         scanner.startScan(null, settings, scanCallback)
         isScanning = true
+        scheduleScanPrune()
         log("开始扫描 0xFFF0 广播设备...")
-        notifyState("扫描中...", currentDevice)
     }
 
     fun stopScan() {
+        cancelScanPrune()
         if (!isScanning) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
@@ -566,9 +662,44 @@ class BleClientManager(
         }
         isScanning = false
         log("已停止 BLE 扫描")
-        if (!isChannelReady) {
-            notifyState("已停止扫描", currentDevice)
+    }
+
+    private fun scheduleScanPrune() {
+        cancelScanPrune()
+        val task = object : Runnable {
+            override fun run() {
+                if (!isScanning) {
+                    scanPruneRunnable = null
+                    return
+                }
+                val now = SystemClock.uptimeMillis()
+                val removedNames = mutableListOf<String>()
+                val iterator = discoveredMap.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (addr, dev) = iterator.next()
+                    val lastSeen = discoveredLastSeenMs[addr] ?: 0L
+                    if (now - lastSeen >= SCAN_STALE_TIMEOUT_MS) {
+                        iterator.remove()
+                        discoveredLastSeenMs.remove(addr)
+                        removedNames.add("${dev.name} ($addr)")
+                    }
+                }
+                if (removedNames.isNotEmpty()) {
+                    log("扫描列表移除超时未广播设备: ${removedNames.joinToString()}")
+                    listener.onDevicesUpdated(discoveredMap.values.toList())
+                }
+                if (isScanning) {
+                    mainHandler.postDelayed(this, SCAN_PRUNE_CHECK_MS)
+                }
+            }
         }
+        scanPruneRunnable = task
+        mainHandler.postDelayed(task, SCAN_PRUNE_CHECK_MS)
+    }
+
+    private fun cancelScanPrune() {
+        scanPruneRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanPruneRunnable = null
     }
 
     fun connectOrPair(device: BluetoothDevice) {
@@ -1158,22 +1289,32 @@ class BleClientManager(
         if (target != null) {
             val addrMatch = device.address.equals(target.address, ignoreCase = true)
             val nameMatch = !device.name.isNullOrEmpty() && !target.name.isNullOrEmpty() && device.name == target.name
-            return addrMatch || nameMatch
+            if (addrMatch || nameMatch) return true
         }
         val lastAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
         val lastName = prefs.getString(BleConstants.KEY_LAST_NAME, null)
-        val addrMatch = lastAddr != null && device.address.equals(lastAddr, ignoreCase = true)
-        val nameMatch = lastName != null && !device.name.isNullOrEmpty() && device.name == lastName
-        return addrMatch || nameMatch
+        if (lastAddr != null && device.address.equals(lastAddr, ignoreCase = true)) return true
+        if (lastName != null && !device.name.isNullOrEmpty() && device.name == lastName) return true
+        return SavedDeviceStore.loadAll(prefs).any { saved ->
+            device.address.equals(saved.address, ignoreCase = true) ||
+                (!device.name.isNullOrEmpty() && saved.name == device.name)
+        }
     }
 
     private fun findLastBondedDevice(btAdapter: BluetoothAdapter): BluetoothDevice? {
         val lastAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
         val lastName = prefs.getString(BleConstants.KEY_LAST_NAME, null)
         val bonded = btAdapter.bondedDevices?.toList().orEmpty()
-        return bonded.firstOrNull { lastAddr != null && it.address.equals(lastAddr, ignoreCase = true) }
+        val byActive = bonded.firstOrNull { lastAddr != null && it.address.equals(lastAddr, ignoreCase = true) }
             ?: bonded.firstOrNull { lastName != null && it.name == lastName }
-            ?: currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+        if (byActive != null) return byActive
+
+        for (saved in SavedDeviceStore.loadAll(prefs)) {
+            val hit = bonded.firstOrNull { it.address.equals(saved.address, ignoreCase = true) }
+                ?: bonded.firstOrNull { it.name == saved.name }
+            if (hit != null) return hit
+        }
+        return currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
     }
 
     private fun handleIncomingBytes(bytes: ByteArray) {
@@ -1229,18 +1370,12 @@ class BleClientManager(
 
     private fun saveLastBonded(device: BluetoothDevice) {
         if (device.bondState == BluetoothDevice.BOND_BONDED) {
-            prefs.edit()
-                .putString(BleConstants.KEY_LAST_ADDRESS, device.address)
-                .putString(BleConstants.KEY_LAST_NAME, device.name)
-                .apply()
+            SavedDeviceStore.upsert(prefs, device.address, device.name, makeActive = true)
         }
     }
 
-    private fun clearLastBonded() {
-        prefs.edit()
-            .remove(BleConstants.KEY_LAST_ADDRESS)
-            .remove(BleConstants.KEY_LAST_NAME)
-            .apply()
+    private fun removeSavedBondedRecord(address: String) {
+        SavedDeviceStore.remove(prefs, address)
     }
 
     private fun updateDeviceBondInList(address: String, newBondState: Int) {
@@ -1285,6 +1420,8 @@ class BleClientManager(
         private const val SERVICE_DISCOVER_TIMEOUT_MS = 3000L
         private const val INIT_RETRY_DELAY_MS = 300L
         private const val BT_ON_RECONNECT_DELAY_MS = 500L
+        private const val SCAN_STALE_TIMEOUT_MS = 2000L
+        private const val SCAN_PRUNE_CHECK_MS = 500L
         private const val MAX_INIT_RETRIES = 2
 
         private val AUTH_DESYNC_STATUS_CODES = setOf(5, 15, 137)

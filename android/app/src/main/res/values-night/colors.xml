@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 深色冷曜石质感表面层级 -->
+    <color name="surface_canvas">#0D1117</color>
+    <color name="surface_card">#161B24</color>
+    <color name="surface_subtle">#1E2532</color>
+    <color name="surface_card_stroke">#262F3F</color>
+    <color name="surface_divider">#232C3B</color>
+
+    <!-- 品牌主色：深色下柔和天海蓝 -->
+    <color name="brand_primary">#5B9BFF</color>
+    <color name="brand_on_primary">#071A36</color>
+    <color name="brand_container">#1A2C48</color>
+    <color name="brand_on_container">#BFD9FF</color>
+    <color name="brand_ripple">#2E5B9BFF</color>
+
+    <!-- 保活提醒卡：深海夜蓝 Tonal 容器 -->
+    <color name="banner_bg">#172336</color>
+    <color name="banner_icon_bg">#223552</color>
+    <color name="banner_title">#E2EEFF</color>
+    <color name="banner_body">#9DB7DC</color>
+    <color name="banner_dismiss_text">#9DB7DC</color>
+
+    <!-- 文字层级 -->
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_tertiary">#64748B</color>
+    <color name="icon_muted">#94A3B8</color>
+
+    <!-- 克制低饱和语义状态色 -->
+    <color name="status_ready_bg">#102B20</color>
+    <color name="status_ready_text">#4ADE80</color>
+    <color name="status_ready_dot">#34D399</color>
+
+    <color name="status_busy_bg">#172642</color>
+    <color name="status_busy_text">#93C5FD</color>
+    <color name="status_busy_dot">#60A5FA</color>
+
+    <color name="status_warn_bg">#31181B</color>
+    <color name="status_warn_text">#FDA4AF</color>
+    <color name="status_warn_dot">#FB7185</color>
+
+    <color name="status_idle_bg">#202734</color>
+    <color name="status_idle_text">#94A3B8</color>
+    <color name="status_idle_dot">#64748B</color>
+
+    <!-- 危险操作按钮（断开连接） -->
+    <color name="danger_text">#FB7185</color>
+    <color name="danger_stroke">#4C232A</color>
+    <color name="danger_ripple">#26FB7185</color>
+
+    <!-- 抽屉手柄与日志终端 -->
+    <color name="drag_handle">#3B475C</color>
+    <color name="log_terminal_bg">#080C12</color>
+    <color name="log_terminal_text">#CBD5E1</color>
+    <color name="snackbar_bg">#E2E8F0</color>
+    <color name="snackbar_text">#0F172A</color>
+</resources>

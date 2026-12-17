@@ -10,11 +10,17 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanRecord
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.os.DeadObjectException
 import android.os.Looper
+import android.os.ParcelUuid
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -63,6 +69,7 @@ class BleClientManagerTest {
     private class RecordingListener : BleClientListener {
         val logs = mutableListOf<String>()
         val states = mutableListOf<String>()
+        val deviceSnapshots = mutableListOf<List<DiscoveredDevice>>()
         val sentEvents = mutableListOf<SentEvent>()
         val receivedEvents = mutableListOf<Pair<String, Int>>()
 
@@ -82,7 +89,9 @@ class BleClientManagerTest {
             states.add(stateText)
         }
 
-        override fun onDevicesUpdated(devices: List<DiscoveredDevice>) = Unit
+        override fun onDevicesUpdated(devices: List<DiscoveredDevice>) {
+            deviceSnapshots.add(devices)
+        }
 
         override fun onMessageReceived(text: String, byteLength: Int) {
             receivedEvents.add(text to byteLength)
@@ -992,5 +1001,123 @@ class BleClientManagerTest {
         assertEquals(msg2, listener.sentEvents[1].text)
         assertEquals(600, listener.sentEvents[1].byteLength)
         assertTrue(listener.sentEvents[1].success)
+    }
+
+    @Test
+    fun testScanPrunesStaleDeviceAfterTwoSecondsAndKeepsActiveDevice() {
+        val mockScanner = mock(BluetoothLeScanner::class.java)
+        `when`(mockAdapter.bluetoothLeScanner).thenReturn(mockScanner)
+
+        val scanCbCaptor = ArgumentCaptor.forClass(ScanCallback::class.java)
+        manager.startScan()
+        idleMain()
+        verify(mockScanner).startScan(eq(null), any(ScanSettings::class.java), scanCbCaptor.capture())
+        val scanCb = scanCbCaptor.value
+
+        val mockRecord = mock(ScanRecord::class.java)
+        `when`(mockRecord.serviceUuids).thenReturn(listOf(ParcelUuid(BleConstants.SERVICE_UUID)))
+        `when`(mockRecord.getServiceData(ParcelUuid(BleConstants.SERVICE_UUID))).thenReturn(null)
+        `when`(mockRecord.deviceName).thenReturn(pcName)
+
+        val mockResult = mock(ScanResult::class.java)
+        `when`(mockResult.scanRecord).thenReturn(mockRecord)
+        `when`(mockResult.device).thenReturn(mockDevice)
+        `when`(mockResult.rssi).thenReturn(-45)
+
+        // 首次收到广播，列表出现 1 台设备
+        scanCb.onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, mockResult)
+        idleMain()
+        assertEquals(1, listener.deviceSnapshots.last().size)
+        assertEquals(pcAddress, listener.deviceSnapshots.last()[0].address)
+
+        // 1.2 秒后继续收到广播，设备刷新时间戳，不应被误移除
+        shadowOf(Looper.getMainLooper()).idleFor(1200, TimeUnit.MILLISECONDS)
+        scanCb.onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, mockResult)
+        idleMain()
+        shadowOf(Looper.getMainLooper()).idleFor(1000, TimeUnit.MILLISECONDS)
+        assertEquals(1, listener.deviceSnapshots.last().size)
+
+        // 停止广播超过 2 秒后，巡检任务自动移除过期设备
+        shadowOf(Looper.getMainLooper()).idleFor(1500, TimeUnit.MILLISECONDS)
+        assertTrue(listener.deviceSnapshots.last().isEmpty())
+
+        manager.stopScan()
+    }
+
+    @Test
+    fun testSavedDeviceStore_multiDeviceUpsertRemoveAndLegacyMigration() {
+        val prefs = baseApp.getSharedPreferences(BleConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear()
+            .putString(BleConstants.KEY_LAST_ADDRESS, "AA:BB:CC:DD:EE:01")
+            .putString(BleConstants.KEY_LAST_NAME, "Desktop-Home")
+            .commit()
+
+        // 兼容旧版单设备自动迁入列表
+        val migrated = SavedDeviceStore.loadAll(prefs)
+        assertEquals(1, migrated.size)
+        assertEquals("AA:BB:CC:DD:EE:01", migrated[0].address)
+        assertTrue(SavedDeviceStore.contains(prefs, "aa:bb:cc:dd:ee:01"))
+
+        // 追加第二台设备并设为活跃
+        val two = SavedDeviceStore.upsert(prefs, "AA:BB:CC:DD:EE:02", "Laptop-Work", makeActive = true, nowMs = 2000L)
+        assertEquals(2, two.size)
+        assertEquals("AA:BB:CC:DD:EE:02", two[0].address)
+        assertEquals("AA:BB:CC:DD:EE:02", SavedDeviceStore.getActiveAddress(prefs))
+
+        // 移除当前活跃设备后自动回退到剩余设备
+        val afterRemove = SavedDeviceStore.remove(prefs, "AA:BB:CC:DD:EE:02")
+        assertEquals(1, afterRemove.size)
+        assertEquals("AA:BB:CC:DD:EE:01", afterRemove[0].address)
+        assertEquals("AA:BB:CC:DD:EE:01", SavedDeviceStore.getActiveAddress(prefs))
+        assertFalse(SavedDeviceStore.contains(prefs, "AA:BB:CC:DD:EE:02"))
+    }
+
+    @Test
+    fun testMultiDeviceSwitchAndRemoveInBleClientManager() {
+        val pc2Address = "EC:1A:C3:55:99:88"
+        val pc2Name = "Laptop-Office"
+        val mockDevice2 = mock(BluetoothDevice::class.java)
+        `when`(mockDevice2.address).thenReturn(pc2Address)
+        `when`(mockDevice2.name).thenReturn(pc2Name)
+        `when`(mockDevice2.bondState).thenReturn(BluetoothDevice.BOND_BONDED)
+        `when`(mockAdapter.bondedDevices).thenReturn(setOf(mockDevice, mockDevice2))
+        `when`(mockBluetoothManager.getConnectionState(mockDevice2, BluetoothProfile.GATT))
+            .thenReturn(BluetoothProfile.STATE_CONNECTED)
+
+        val gatt1 = createMockGatt()
+        val gatt2 = mock(BluetoothGatt::class.java)
+        `when`(gatt2.device).thenReturn(mockDevice2)
+        `when`(gatt2.services).thenReturn(listOf(mockService))
+        `when`(gatt2.getService(BleConstants.SERVICE_UUID)).thenReturn(mockService)
+        `when`(gatt2.requestMtu(anyInt())).thenReturn(true)
+        `when`(gatt2.discoverServices()).thenReturn(true)
+        `when`(gatt2.setCharacteristicNotification(any(), anyBoolean())).thenReturn(true)
+        `when`(gatt2.writeDescriptor(any(), any())).thenReturn(0)
+
+        val cb1Captor = bindConnectGattSequence(mockDevice, gatt1)
+        val cb2Captor = bindConnectGattSequence(mockDevice2, gatt2)
+
+        // 先连 PC1 并就绪
+        manager.reconnectLastBondedSilent()
+        connectAndBecomeReady(gatt1, cb1Captor.value)
+        assertTrue(manager.isChannelReady())
+
+        // 切换到 PC2：应自动保存两台设备，断开 PC1 并连上 PC2
+        assertTrue(manager.connectSavedDevice(pc2Address))
+        shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
+        connectAndBecomeReady(gatt2, cb2Captor.value)
+
+        val saved = manager.getSavedDevices()
+        assertEquals(2, saved.size)
+        assertEquals(pc2Address, saved[0].address)
+        assertEquals(pcAddress, saved[1].address)
+        verify(gatt1, atLeastOnce()).close()
+        assertTrue(manager.isChannelReady())
+
+        // 移除非活跃的 PC1，不影响 PC2 的活跃通道
+        manager.removeSavedDevice(pcAddress)
+        assertTrue(manager.isChannelReady())
+        assertEquals(1, manager.getSavedDevices().size)
+        assertEquals(pc2Address, manager.getSavedDevices()[0].address)
     }
 }

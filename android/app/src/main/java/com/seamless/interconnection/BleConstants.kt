@@ -11,4 +11,5 @@ object BleConstants {
     const val PREFS_NAME = "seamless_ble_m1"
     const val KEY_LAST_ADDRESS = "last_bonded_address"
     const val KEY_LAST_NAME = "last_bonded_name"
+    const val KEY_SAVED_DEVICES = "saved_paired_devices_json"
 }
