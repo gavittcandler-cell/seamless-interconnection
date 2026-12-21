@@ -48,8 +48,12 @@ private:
     bool AddTrayIcon();
     void RemoveTrayIcon();
     void UpdateTrayIconAndTooltip();
-    void ShowTrayNotification(const std::wstring& title, const std::wstring& body);
+    void ShowTrayNotification(
+        const std::wstring& title,
+        const std::wstring& body,
+        DWORD infoFlags = NIIF_INFO | NIIF_NOSOUND);
     void ShowContextMenu();
+    void CheckBluetoothPairingNotification(bool allowBalloon);
 
     void OnCommand(UINT cmdId);
     void OnPowerBroadcast(WPARAM powerEvent);
@@ -70,10 +74,18 @@ private:
     AppConfig config_{};
     std::unique_ptr<BleGattServer> bleServer_;
 
+    enum class ActiveBalloonKind {
+        None,
+        Clipboard,
+        PairingNotifyDisabled,
+    };
+
     HICON iconGreen_ = nullptr;
     HICON iconBlue_ = nullptr;
     HICON iconGray_ = nullptr;
     bool trayAdded_ = false;
+    ActiveBalloonKind lastBalloonKind_ = ActiveBalloonKind::None;
+    bool pairingNotifyPromptShown_ = false;
 
     std::mutex statusMutex_;
     BleStatusSnapshot currentStatus_{};

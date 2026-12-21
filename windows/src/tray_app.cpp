@@ -1,4 +1,5 @@
 #include "tray_app.h"
+#include "pairing_notify_checker.h"
 #include "utf8_util.h"
 
 #include <dbt.h>
@@ -21,7 +22,7 @@ constexpr UINT WM_APP_CLIPBOARD_WRITE = WM_APP + 3;
 
 constexpr UINT_PTR kTimerWakeDebounce = 1001;
 
-// 固定 7 项托盘右键菜单命令 ID
+// 托盘右键菜单命令 ID
 constexpr UINT IDM_STATUS = 2001;
 constexpr UINT IDM_TOGGLE_NOTIFY = 2002;
 constexpr UINT IDM_TOGGLE_AUTOSTART = 2003;
@@ -29,6 +30,7 @@ constexpr UINT IDM_RESTART_BLE = 2004;
 constexpr UINT IDM_RESET_BLUETOOTH = 2005;
 constexpr UINT IDM_OPEN_LOG = 2006;
 constexpr UINT IDM_EXIT = 2007;
+constexpr UINT IDM_OPEN_PAIRING_SETTINGS = 2008;
 
 struct ClipboardDispatchPayload {
     std::wstring text;
@@ -36,9 +38,12 @@ struct ClipboardDispatchPayload {
     bool success = false;
 };
 
-// 在内存中生成 32x32 带透明背景的圆角纯色图标（带白色内框与双向传输条纹），零外部 .ico 文件依赖。
-HICON CreateBadgeIcon(BYTE r, BYTE g, BYTE b) {
+// 基于嵌入资源中的 A2 应用图标生成 32x32 托盘图标，并在右下角叠加带白边的状态圆点。
+HICON CreateA2StatusIcon(HINSTANCE hInstance, BYTE dotR, BYTE dotG, BYTE dotB) {
     constexpr int kSize = 32;
+    HICON baseIcon = static_cast<HICON>(
+        LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, kSize, kSize, LR_DEFAULTCOLOR));
+
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
     bi.bV5Width = kSize;
@@ -60,47 +65,68 @@ HICON CreateBadgeIcon(BYTE r, BYTE g, BYTE b) {
         &bits,
         nullptr,
         0);
-    ReleaseDC(nullptr, screenDc);
     if (!colorBmp || !bits) {
+        ReleaseDC(nullptr, screenDc);
         if (colorBmp) DeleteObject(colorBmp);
-        return LoadIconW(nullptr, IDI_APPLICATION);
+        return baseIcon ? baseIcon : LoadIconW(nullptr, IDI_APPLICATION);
     }
 
     auto* pixels = static_cast<uint32_t*>(bits);
     std::memset(pixels, 0, kSize * kSize * sizeof(uint32_t));
 
-    const float cx = (kSize - 1) * 0.5f;
-    const float cy = (kSize - 1) * 0.5f;
-    const float radius = 14.0f;
+    if (baseIcon) {
+        HDC memDc = CreateCompatibleDC(screenDc);
+        HGDIOBJ oldBmp = SelectObject(memDc, colorBmp);
+        DrawIconEx(memDc, 0, 0, baseIcon, kSize, kSize, 0, nullptr, DI_NORMAL);
+        SelectObject(memDc, oldBmp);
+        DeleteDC(memDc);
+        DestroyIcon(baseIcon);
+    }
+    ReleaseDC(nullptr, screenDc);
 
+    // 在右下角叠加抗锯齿状态圆点（外圈 1.5px 白色描边，内圈实心语义色）
+    const float cx = 25.0f;
+    const float cy = 25.0f;
+    const float innerR = 4.5f;
+    const float outerR = 6.2f;
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
-            const float dx = x - cx;
-            const float dy = y - cy;
+            const float dx = static_cast<float>(x) - cx;
+            const float dy = static_cast<float>(y) - cy;
             const float dist = std::sqrt(dx * dx + dy * dy);
-            if (dist <= radius) {
-                BYTE pr = r, pg = g, pb = b, pa = 255;
-                // 中心画简洁白色剪贴板图形
-                const bool inBoard = (x >= 10 && x <= 21 && y >= 9 && y <= 23);
-                const bool inClip = (x >= 13 && x <= 18 && y >= 7 && y <= 10);
-                const bool inInner = (x >= 12 && x <= 19 && y >= 12 && y <= 21);
-                const bool inLine1 = (x >= 13 && x <= 18 && y == 15);
-                const bool inLine2 = (x >= 13 && x <= 17 && y == 18);
-                if (inClip || (inBoard && !inInner) || inLine1 || inLine2) {
-                    pr = 255;
-                    pg = 255;
-                    pb = 255;
+            if (dist <= outerR + 0.5f) {
+                float coverage = 1.0f;
+                if (dist > outerR - 0.5f) {
+                    coverage = std::clamp(outerR + 0.5f - dist, 0.0f, 1.0f);
                 }
-                // 边缘轻微抗锯齿
-                if (dist > radius - 1.0f) {
-                    const float alphaF = (radius - dist) * 255.0f;
-                    pa = static_cast<BYTE>(std::clamp(alphaF, 0.0f, 255.0f));
+                BYTE sr = 255, sg = 255, sb = 255;
+                if (dist <= innerR) {
+                    sr = dotR;
+                    sg = dotG;
+                    sb = dotB;
+                } else if (dist < innerR + 1.0f) {
+                    const float t = dist - innerR;
+                    sr = static_cast<BYTE>(dotR * (1.0f - t) + 255.0f * t);
+                    sg = static_cast<BYTE>(dotG * (1.0f - t) + 255.0f * t);
+                    sb = static_cast<BYTE>(dotB * (1.0f - t) + 255.0f * t);
                 }
-                pixels[y * kSize + x] =
-                    (static_cast<uint32_t>(pa) << 24) |
-                    (static_cast<uint32_t>(pr) << 16) |
-                    (static_cast<uint32_t>(pg) << 8) |
-                    static_cast<uint32_t>(pb);
+                const uint32_t dst = pixels[y * kSize + x];
+                const float da = static_cast<float>((dst >> 24) & 0xFF) / 255.0f;
+                const float dr = static_cast<float>((dst >> 16) & 0xFF);
+                const float dg = static_cast<float>((dst >> 8) & 0xFF);
+                const float db = static_cast<float>(dst & 0xFF);
+
+                const float outA = coverage + da * (1.0f - coverage);
+                if (outA > 0.0f) {
+                    const float outR = (sr * coverage + dr * da * (1.0f - coverage)) / outA;
+                    const float outG = (sg * coverage + dg * da * (1.0f - coverage)) / outA;
+                    const float outB = (sb * coverage + db * da * (1.0f - coverage)) / outA;
+                    pixels[y * kSize + x] =
+                        (static_cast<uint32_t>(std::clamp(outA * 255.0f, 0.0f, 255.0f)) << 24) |
+                        (static_cast<uint32_t>(std::clamp(outR, 0.0f, 255.0f)) << 16) |
+                        (static_cast<uint32_t>(std::clamp(outG, 0.0f, 255.0f)) << 8) |
+                        static_cast<uint32_t>(std::clamp(outB, 0.0f, 255.0f));
+                }
             }
         }
     }
@@ -204,6 +230,7 @@ int TrayApp::Run() {
     }
 
     AddTrayIcon();
+    CheckBluetoothPairingNotification(/*allowBalloon=*/true);
 
     BleServerCallbacks callbacks;
     callbacks.onTextWritten = [this](const std::vector<uint8_t>& rawUtf8) {
@@ -256,15 +283,36 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     switch (msg) {
-        case WM_APP_TRAY:
-            if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+        case WM_APP_TRAY: {
+            const UINT trayEvent = LOWORD(lParam);
+            if (trayEvent == WM_RBUTTONUP || trayEvent == WM_CONTEXTMENU) {
                 ShowContextMenu();
+            } else if (trayEvent == NIN_BALLOONUSERCLICK) {
+                if (lastBalloonKind_ == ActiveBalloonKind::PairingNotifyDisabled) {
+                    lastBalloonKind_ = ActiveBalloonKind::None;
+                    logger_.Info("[配对通知引导] 用户点击托盘通知，打开系统蓝牙设置 (bthprops.cpl)");
+                    if (!OpenBluetoothPairingSettings(hwnd_)) {
+                        logger_.Warn("[配对通知引导] 打开 bthprops.cpl 失败");
+                    }
+                }
+            } else if (trayEvent == NIN_BALLOONTIMEOUT || trayEvent == NIN_BALLOONHIDE) {
+                lastBalloonKind_ = ActiveBalloonKind::None;
             }
             return 0;
+        }
 
-        case WM_APP_STATUS_UPDATE:
+        case WM_APP_STATUS_UPDATE: {
             UpdateTrayIconAndTooltip();
+            BleStatusSnapshot snap;
+            {
+                std::lock_guard<std::mutex> lock(statusMutex_);
+                snap = currentStatus_;
+            }
+            if (snap.kind == BleStatusKind::Advertising) {
+                CheckBluetoothPairingNotification(/*allowBalloon=*/true);
+            }
             return 0;
+        }
 
         case WM_APP_CLIPBOARD_WRITE: {
             auto* payload = reinterpret_cast<ClipboardDispatchPayload*>(lParam);
@@ -280,6 +328,7 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (config_.notifyOnClipboard) {
                     const std::wstring body =
                         preview + L" (" + std::to_wstring(payload->rawBytes) + L" B)";
+                    lastBalloonKind_ = ActiveBalloonKind::Clipboard;
                     ShowTrayNotification(L"已收到手机剪贴板", body);
                 }
             } else {
@@ -338,9 +387,9 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 void TrayApp::CreateTrayIcons() {
-    iconGreen_ = CreateBadgeIcon(0x2E, 0xA0, 0x43);  // 已连接：绿色
-    iconBlue_ = CreateBadgeIcon(0x09, 0x69, 0xDA);   // 广播等待/处理中：蓝色
-    iconGray_ = CreateBadgeIcon(0x6E, 0x77, 0x81);   // 蓝牙未开/异常：灰色
+    iconGreen_ = CreateA2StatusIcon(hInstance_, 0x12, 0xB7, 0x6A);  // 已连接：A2 + 绿色圆点
+    iconBlue_ = CreateA2StatusIcon(hInstance_, 0x2E, 0x7C, 0xF6);   // 广播等待/处理中：A2 + 蓝色圆点
+    iconGray_ = CreateA2StatusIcon(hInstance_, 0x8C, 0x95, 0x9F);   // 蓝牙未开/异常：A2 + 灰色圆点
 }
 
 void TrayApp::DestroyTrayIcons() {
@@ -427,17 +476,45 @@ void TrayApp::UpdateTrayIconAndTooltip() {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayApp::ShowTrayNotification(const std::wstring& title, const std::wstring& body) {
+void TrayApp::ShowTrayNotification(
+    const std::wstring& title,
+    const std::wstring& body,
+    DWORD infoFlags) {
     if (!trayAdded_ || !hwnd_) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(NOTIFYICONDATAW);
     nid.hWnd = hwnd_;
     nid.uID = kTrayIconId;
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    nid.dwInfoFlags = infoFlags;
     CopyWideTruncated(nid.szInfoTitle, ARRAYSIZE(nid.szInfoTitle), title);
     CopyWideTruncated(nid.szInfo, ARRAYSIZE(nid.szInfo), body);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void TrayApp::CheckBluetoothPairingNotification(bool allowBalloon) {
+    const bool enabled = IsBluetoothPairingNotificationEnabled();
+    if (enabled) {
+        if (pairingNotifyPromptShown_) {
+            logger_.Info("[配对通知检测] 检测到系统蓝牙配对通知已重新开启");
+            pairingNotifyPromptShown_ = false;
+        }
+        return;
+    }
+
+    if (!pairingNotifyPromptShown_) {
+        logger_.Warn(
+            "[配对通知检测] 检测到 HKCU\\Software\\Microsoft\\BluetoothAuthenticationAgent\\AcceptIncomingRequests=0，"
+            "新手机首次配对将无弹窗提示");
+    }
+    if (allowBalloon && !pairingNotifyPromptShown_) {
+        pairingNotifyPromptShown_ = true;
+        lastBalloonKind_ = ActiveBalloonKind::PairingNotifyDisabled;
+        ShowTrayNotification(
+            L"系统已关闭蓝牙配对通知",
+            L"新手机将无法配对。点击此通知打开蓝牙设置，勾选「当新的蓝牙设备要连接时通知我」。",
+            NIIF_WARNING | NIIF_NOSOUND);
+    }
 }
 
 void TrayApp::ShowContextMenu() {
@@ -450,10 +527,13 @@ void TrayApp::ShowContextMenu() {
         snap = currentStatus_;
     }
     const bool autostartOn = autostartManager_.IsEnabled();
+    const bool pairingNotifyEnabled = IsBluetoothPairingNotificationEnabled();
 
-    // 严格固定 7 项菜单，无隐藏选项
     const std::wstring statusLabel = L"状态：" + snap.displayText;
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, statusLabel.c_str());
+    if (!pairingNotifyEnabled) {
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_PAIRING_SETTINGS, L"开启蓝牙配对通知（未开启）");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         menu,
@@ -527,6 +607,13 @@ void TrayApp::OnCommand(UINT cmdId) {
             ShellExecuteW(hwnd_, L"open", logPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
+        case IDM_OPEN_PAIRING_SETTINGS:
+            logger_.Info("[托盘菜单] 用户点击「开启蓝牙配对通知（未开启）」，打开 bthprops.cpl");
+            if (!OpenBluetoothPairingSettings(hwnd_)) {
+                logger_.Warn("[托盘菜单] 打开 bthprops.cpl 失败");
+            }
+            break;
+
         case IDM_EXIT:
             logger_.Info("[托盘菜单] 用户点击「退出」");
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);

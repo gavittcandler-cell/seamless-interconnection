@@ -26,13 +26,13 @@ using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
 using namespace winrt::Windows::Devices::Radios;
 using namespace winrt::Windows::Storage::Streams;
 
-// 0000fff0-0000-1000-8000-00805f9b34fb
+// 项目专用 128-bit Service UUID: 9f6a4c10-3b7e-4d28-9a51-6e8b2c4f7a01
 constexpr guid kServiceUuid{
-    0x0000fff0, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb}};
+    0x9f6a4c10, 0x3b7e, 0x4d28, {0x9a, 0x51, 0x6e, 0x8b, 0x2c, 0x4f, 0x7a, 0x01}};
 
-// 0000fff1-0000-1000-8000-00805f9b34fb
+// 项目专用 128-bit Characteristic UUID: 9f6a4c11-3b7e-4d28-9a51-6e8b2c4f7a01
 constexpr guid kCharUuid{
-    0x0000fff1, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb}};
+    0x9f6a4c11, 0x3b7e, 0x4d28, {0x9a, 0x51, 0x6e, 0x8b, 0x2c, 0x4f, 0x7a, 0x01}};
 
 IBuffer BytesToBuffer(const uint8_t* data, size_t size) {
     DataWriter writer;
@@ -116,15 +116,55 @@ struct BleGattServer::Impl {
     bool hasCharTokens = false;
     bool hasAdvToken = false;
 
-    std::wstring connectedDeviceName;
+    // 真实物理链路与会话状态追踪（解决已配对设备 CCCD 持久化导致断连不触发 SubscribedClientsChanged 的假已连接问题）
+    BluetoothLEDevice trackedLeDevice{nullptr};
+    GattSession trackedSession{nullptr};
+    event_token connStatusToken{};
+    event_token sessionStatusToken{};
+    bool hasConnStatusToken = false;
+    bool hasSessionStatusToken = false;
 
-    bool InterruptibleSleep(BleGattServer& owner, int totalMs) {
+    std::wstring trackedDeviceId;
+    std::wstring connectedDeviceName;
+    bool isClientConnected = false;
+
+    void DetachTrackedClient() {
+        if (trackedLeDevice && hasConnStatusToken) {
+            try { trackedLeDevice.ConnectionStatusChanged(connStatusToken); } catch (...) {}
+            hasConnStatusToken = false;
+        }
+        if (trackedSession && hasSessionStatusToken) {
+            try { trackedSession.SessionStatusChanged(sessionStatusToken); } catch (...) {}
+            hasSessionStatusToken = false;
+        }
+        if (trackedSession) {
+            try { trackedSession.Close(); } catch (...) {}
+            trackedSession = nullptr;
+        }
+        if (trackedLeDevice) {
+            try { trackedLeDevice.Close(); } catch (...) {}
+            trackedLeDevice = nullptr;
+        }
+        trackedDeviceId.clear();
+        connectedDeviceName.clear();
+        isClientConnected = false;
+    }
+
+    bool InterruptibleSleep(BleGattServer& owner, int totalMs, bool wakeOnAnyCommand = false) {
         std::unique_lock<std::mutex> lock(owner.queueMutex_);
         owner.queueCv_.wait_for(
             lock,
             std::chrono::milliseconds(totalMs),
-            [&] { return owner.stopping_.load(); });
-        return !owner.stopping_.load();
+            [&] {
+                if (owner.stopping_.load()) {
+                    return true;
+                }
+                return wakeOnAnyCommand && !owner.queue_.empty();
+            });
+        if (owner.stopping_.load()) {
+            return false;
+        }
+        return !(wakeOnAnyCommand && !owner.queue_.empty());
     }
 
     void RevokeAndClearProvider(RollingLogger& logger) {
@@ -154,7 +194,7 @@ struct BleGattServer::Impl {
         textChar = nullptr;
         provider = nullptr;
         advParams = nullptr;
-        connectedDeviceName.clear();
+        DetachTrackedClient();
     }
 
     void RevokeAndClearRadio() {
@@ -225,8 +265,6 @@ struct BleGattServer::Impl {
         if (owner.stopping_.load()) {
             return;
         }
-        owner.logger_.Info("[GATT 服务] 开始创建并启动服务（触发原因: " + reason + "）");
-        owner.EmitStatus(BleStatusKind::Rebuilding, L"正在启动 BLE 服务...");
 
         RevokeAndClearProvider(owner.logger_);
 
@@ -246,6 +284,9 @@ struct BleGattServer::Impl {
             owner.EmitStatus(BleStatusKind::BluetoothOff, L"蓝牙未开启");
             return;
         }
+
+        owner.logger_.Info("[GATT 服务] 开始创建并启动服务（触发原因: " + reason + "）");
+        owner.EmitStatus(BleStatusKind::Rebuilding, L"正在启动 BLE 服务...");
 
         if (!adapter) {
             try {
@@ -282,7 +323,7 @@ struct BleGattServer::Impl {
             auto charResult = provider.Service().CreateCharacteristicAsync(kCharUuid, params).get();
             if (charResult.Error() != BluetoothError::Success) {
                 const std::string errName = BluetoothErrorName(charResult.Error());
-                owner.logger_.Error("[GATT 服务] 创建特征 0xFFF1 失败: " + errName);
+                owner.logger_.Error("[GATT 服务] 创建专用特征 (9f6a4c11-...) 失败: " + errName);
                 RevokeAndClearProvider(owner.logger_);
                 owner.EmitStatus(BleStatusKind::Error, L"创建 GATT 特征失败 (" + Utf8ToWide(errName) + L")");
                 return;
@@ -309,6 +350,15 @@ struct BleGattServer::Impl {
             writeToken = textChar.WriteRequested([&owner](GattLocalCharacteristic const&, GattWriteRequestedEventArgs const& args) {
                 auto deferral = args.GetDeferral();
                 try {
+                    auto session = args.Session();
+                    if (session) {
+                        Command syncCmd;
+                        syncCmd.type = CommandType::ResolveConnectedClient;
+                        syncCmd.reason = "收到客户端写入";
+                        syncCmd.deviceId = std::wstring(session.DeviceId().Id());
+                        syncCmd.maxPduSize = session.MaxPduSize();
+                        owner.EnqueueCommand(std::move(syncCmd));
+                    }
                     auto req = args.GetRequestAsync().get();
                     const auto raw = BufferToBytes(req.Value());
                     bool writeOk = false;
@@ -338,7 +388,7 @@ struct BleGattServer::Impl {
                 try {
                     auto clients = sender.SubscribedClients();
                     const uint32_t count = clients.Size();
-                    owner.logger_.Info("[订阅变化] 当前订阅 0xFFF1 Notify 的客户端数: " + std::to_string(count));
+                    owner.logger_.Info("[订阅变化] 当前订阅专用特征 Notify 的客户端数: " + std::to_string(count));
                     if (count > 0) {
                         auto session = clients.GetAt(0).Session();
                         Command cmd;
@@ -396,10 +446,10 @@ struct BleGattServer::Impl {
             }
             const auto advStatus = provider.AdvertisementStatus();
             owner.logger_.Info(
-                std::string("[GATT 服务] 0xFFF0 / 0xFFF1 已就绪，广播状态=") + AdvStatusName(advStatus));
+                std::string("[GATT 服务] 专用 128-bit 服务/特征已就绪，广播状态=") + AdvStatusName(advStatus));
             if (advStatus == GattServiceProviderAdvertisementStatus::Started ||
                 advStatus == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData) {
-                if (connectedDeviceName.empty()) {
+                if (!isClientConnected) {
                     owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
                 }
             } else {
@@ -442,8 +492,8 @@ struct BleGattServer::Impl {
         if (owner.stopping_.load() || !provider || !advParams) {
             return;
         }
-        // 先延迟等待短暂瞬态（如启动时 12ms 内 Aborted -> Started）自然稳定，再二次复查状态
-        if (!InterruptibleSleep(owner, 800)) {
+        // 先延迟等待短暂瞬态（如启动时 12ms 内 Aborted -> Started）自然稳定；若期间来了蓝牙开关等新命令立即唤醒让路
+        if (!InterruptibleSleep(owner, 800, /*wakeOnAnyCommand=*/true)) {
             return;
         }
         if (owner.stopping_.load() || !provider || !advParams) {
@@ -471,7 +521,7 @@ struct BleGattServer::Impl {
             }
             const auto newSt = provider.AdvertisementStatus();
             owner.logger_.Info(std::string("[广播恢复] 重开结果=") + AdvStatusName(newSt));
-            if (connectedDeviceName.empty() &&
+            if (!isClientConnected &&
                 (newSt == GattServiceProviderAdvertisementStatus::Started ||
                  newSt == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData)) {
                 owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
@@ -484,33 +534,171 @@ struct BleGattServer::Impl {
 
     void ResolveClientOnWorker(BleGattServer& owner, const std::wstring& deviceId, uint16_t maxPduSize) {
         if (deviceId.empty()) {
-            if (!connectedDeviceName.empty()) {
-                owner.logger_.Info("[连接断开] 设备已取消订阅/断开: " + WideToUtf8(connectedDeviceName));
-                connectedDeviceName.clear();
+            const std::wstring prevName = connectedDeviceName;
+            const bool wasConnected = isClientConnected;
+            DetachTrackedClient();
+            if (wasConnected && !prevName.empty()) {
+                owner.logger_.Info("[连接断开] 设备已取消订阅/断开: " + WideToUtf8(prevName));
             }
             if (provider) {
-                EnsureAdvertisingOnWorker(owner, "客户端断开");
+                EnsureAdvertisingOnWorker(owner, "客户端取消订阅");
                 owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
             }
             return;
         }
 
-        std::wstring friendlyName = L"已连接手机";
-        try {
-            auto dev = BluetoothLEDevice::FromIdAsync(deviceId).get();
-            if (dev && !dev.Name().empty()) {
-                friendlyName = std::wstring(dev.Name());
+        // 若已经追踪同一设备且已经处于连接态，跳过重复绑定，只保留现有监听
+        if (trackedDeviceId == deviceId && trackedLeDevice && isClientConnected) {
+            return;
+        }
+
+        const bool isNewDevice = (trackedDeviceId != deviceId) || !trackedLeDevice;
+        std::wstring friendlyName = connectedDeviceName.empty() ? L"已连接手机" : connectedDeviceName;
+        bool liveConnected = false;
+        uint16_t effectiveMtu = maxPduSize;
+
+        if (isNewDevice) {
+            DetachTrackedClient();
+            trackedDeviceId = deviceId;
+            try {
+                trackedLeDevice = BluetoothLEDevice::FromIdAsync(deviceId).get();
+                if (trackedLeDevice) {
+                    if (!trackedLeDevice.Name().empty()) {
+                        friendlyName = std::wstring(trackedLeDevice.Name());
+                    }
+                    if (trackedLeDevice.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
+                        liveConnected = true;
+                    }
+                    const std::wstring capturedId = deviceId;
+                    connStatusToken = trackedLeDevice.ConnectionStatusChanged(
+                        [&owner, capturedId](BluetoothLEDevice const& sender, winrt::Windows::Foundation::IInspectable const&) {
+                            if (owner.stopping_.load()) {
+                                return;
+                            }
+                            try {
+                                const bool connected = (sender.ConnectionStatus() == BluetoothConnectionStatus::Connected);
+                                Command cmd;
+                                cmd.type = CommandType::LinkStateChanged;
+                                cmd.reason = "ConnectionStatusChanged";
+                                cmd.deviceId = capturedId;
+                                cmd.linkConnected = connected;
+                                owner.EnqueueCommand(std::move(cmd));
+                            } catch (...) {
+                            }
+                        });
+                    hasConnStatusToken = true;
+
+                    try {
+                        trackedSession = GattSession::FromDeviceIdAsync(trackedLeDevice.BluetoothDeviceId()).get();
+                        if (trackedSession) {
+                            if (trackedSession.SessionStatus() == GattSessionStatus::Active) {
+                                liveConnected = true;
+                            }
+                            if (trackedSession.MaxPduSize() > effectiveMtu) {
+                                effectiveMtu = trackedSession.MaxPduSize();
+                            }
+                            sessionStatusToken = trackedSession.SessionStatusChanged(
+                                [&owner, capturedId](GattSession const& sender, GattSessionStatusChangedEventArgs const& args) {
+                                    if (owner.stopping_.load()) {
+                                        return;
+                                    }
+                                    try {
+                                        const bool active = (args.Status() == GattSessionStatus::Active);
+                                        Command cmd;
+                                        cmd.type = CommandType::LinkStateChanged;
+                                        cmd.reason = "SessionStatusChanged";
+                                        cmd.deviceId = capturedId;
+                                        cmd.linkConnected = active;
+                                        cmd.maxPduSize = sender.MaxPduSize();
+                                        owner.EnqueueCommand(std::move(cmd));
+                                    } catch (...) {
+                                    }
+                                });
+                            hasSessionStatusToken = true;
+                        }
+                    } catch (const winrt::hresult_error& ex) {
+                        owner.logger_.Warn("[GattSession 绑定] 异常: " + FormatHResult(ex));
+                    } catch (...) {
+                    }
+                }
+            } catch (const winrt::hresult_error& ex) {
+                owner.logger_.Warn("[客户端名称解析] 异常: " + FormatHResult(ex));
+            } catch (...) {
             }
-        } catch (const winrt::hresult_error& ex) {
-            owner.logger_.Warn("[客户端名称解析] 异常: " + FormatHResult(ex));
-        } catch (...) {
+        } else {
+            try {
+                if (trackedLeDevice && trackedLeDevice.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
+                    liveConnected = true;
+                }
+                if (trackedSession && trackedSession.SessionStatus() == GattSessionStatus::Active) {
+                    liveConnected = true;
+                    if (trackedSession.MaxPduSize() > effectiveMtu) {
+                        effectiveMtu = trackedSession.MaxPduSize();
+                    }
+                }
+            } catch (...) {
+            }
         }
 
         connectedDeviceName = friendlyName;
+        if (liveConnected) {
+            isClientConnected = true;
+            owner.logger_.Info(
+                "[已连接] 设备=" + WideToUtf8(friendlyName) +
+                " | MTU(MaxPduSize)=" + std::to_string(effectiveMtu) + " B");
+            owner.EmitStatus(BleStatusKind::Connected, L"已连接：" + friendlyName);
+        } else {
+            isClientConnected = false;
+            owner.logger_.Info(
+                "[订阅同步] 保留已配对设备订阅记录，但当前物理链路未连接: " + WideToUtf8(friendlyName));
+            if (provider) {
+                owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
+            }
+        }
+    }
+
+    void HandleLinkStateChangedOnWorker(
+        BleGattServer& owner,
+        const std::wstring& deviceId,
+        bool connected,
+        uint16_t maxPduSize,
+        const std::string& source) {
+        if (deviceId.empty() || deviceId != trackedDeviceId) {
+            return;
+        }
+        const std::wstring displayName = connectedDeviceName.empty() ? L"已连接手机" : connectedDeviceName;
+
+        if (connected) {
+            if (isClientConnected) {
+                return;
+            }
+            uint16_t effectiveMtu = maxPduSize;
+            if (trackedSession) {
+                try {
+                    if (trackedSession.MaxPduSize() > effectiveMtu) {
+                        effectiveMtu = trackedSession.MaxPduSize();
+                    }
+                } catch (...) {
+                }
+            }
+            isClientConnected = true;
+            owner.logger_.Info(
+                "[已连接] 链路恢复 (" + source + ") 设备=" + WideToUtf8(displayName) +
+                " | MTU(MaxPduSize)=" + std::to_string(effectiveMtu) + " B");
+            owner.EmitStatus(BleStatusKind::Connected, L"已连接：" + displayName);
+            return;
+        }
+
+        if (!isClientConnected) {
+            return;
+        }
+        isClientConnected = false;
         owner.logger_.Info(
-            "[已连接] 设备=" + WideToUtf8(friendlyName) +
-            " | MTU(MaxPduSize)=" + std::to_string(maxPduSize) + " B");
-        owner.EmitStatus(BleStatusKind::Connected, L"已连接：" + friendlyName);
+            "[连接断开] 物理链路已断开 (" + source + "): " + WideToUtf8(displayName));
+        if (provider) {
+            owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
+            EnsureAdvertisingOnWorker(owner, "链路断开(" + source + ")");
+        }
     }
 
     void ResetBluetoothRadioOnWorker(BleGattServer& owner) {
@@ -662,7 +850,7 @@ void BleGattServer::WorkerLoop() {
                 break;
 
             case CommandType::AdvertisementStarted:
-                if (impl_->provider && impl_->connectedDeviceName.empty()) {
+                if (impl_->provider && !impl_->isClientConnected) {
                     EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
                 }
                 break;
@@ -675,10 +863,26 @@ void BleGattServer::WorkerLoop() {
                 impl_->ResolveClientOnWorker(*this, cmd.deviceId, cmd.maxPduSize);
                 break;
 
+            case CommandType::LinkStateChanged:
+                impl_->HandleLinkStateChangedOnWorker(
+                    *this, cmd.deviceId, cmd.linkConnected, cmd.maxPduSize, cmd.reason);
+                break;
+
             case CommandType::DeviceChanged:
                 if (!impl_->provider) {
-                    impl_->RevokeAndClearRadio();
-                    impl_->RunRebuildWithGuard(*this, cmd.reason);
+                    // 若 Radio 句柄仍有效且明确为关闭态，说明只是用户关了蓝牙引发的设备树波动，直接跳过不刷屏
+                    bool radioKnownOff = false;
+                    if (impl_->radio) {
+                        try {
+                            radioKnownOff = (impl_->radio.State() != RadioState::On);
+                        } catch (...) {
+                            radioKnownOff = false;
+                        }
+                    }
+                    if (!radioKnownOff) {
+                        impl_->RevokeAndClearRadio();
+                        impl_->RunRebuildWithGuard(*this, cmd.reason);
+                    }
                 }
                 break;
 

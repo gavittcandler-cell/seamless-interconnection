@@ -31,11 +31,14 @@ class SeamlessApp : Application(), BleClientListener {
     var lastDiscoveredDevices: List<DiscoveredDevice> = emptyList()
         private set
 
+    var lastPendingPairing: PendingPairingState? = null
+        private set
+
     override fun onCreate() {
         super.onCreate()
         bleManager = BleClientManager(applicationContext, this)
         bleManager.register()
-        recordLog("M2 应用进程已初始化（Service=0xFFF0, Char=0xFFF1）")
+        recordLog("应用进程已初始化（专用 128-bit UUID）")
     }
 
     fun attachUiListener(listener: BleClientListener?) {
@@ -84,6 +87,11 @@ class SeamlessApp : Application(), BleClientListener {
     override fun onDevicesUpdated(devices: List<DiscoveredDevice>) {
         lastDiscoveredDevices = devices
         uiListener?.onDevicesUpdated(devices)
+    }
+
+    override fun onPendingPairingChanged(pending: PendingPairingState?) {
+        lastPendingPairing = pending
+        uiListener?.onPendingPairingChanged(pending)
     }
 
     override fun onMessageReceived(text: String, byteLength: Int) {

@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 
 data class DiscoveredDevice(
     val device: BluetoothDevice,
@@ -30,12 +31,22 @@ data class DiscoveredDevice(
     val serviceDataHex: String,
 )
 
+data class PendingPairingState(
+    val device: BluetoothDevice,
+    val address: String,
+    val name: String,
+    val statusText: String,
+    val isFailed: Boolean = false,
+    val canRetry: Boolean = false,
+)
+
 interface BleClientListener {
     fun onLog(message: String)
     fun onStateChanged(stateText: String, deviceName: String?, address: String?, bondState: Int?, mtu: Int?)
     fun onDevicesUpdated(devices: List<DiscoveredDevice>)
     fun onMessageReceived(text: String, byteLength: Int)
     fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int)
+    fun onPendingPairingChanged(pending: PendingPairingState?) {}
 }
 
 @SuppressLint("MissingPermission")
@@ -49,11 +60,27 @@ class BleClientManager(
     private val prefs = context.getSharedPreferences(BleConstants.PREFS_NAME, Context.MODE_PRIVATE)
 
     private val discoveredMap = LinkedHashMap<String, DiscoveredDevice>()
+    private val discoveredLastSeenMs = HashMap<String, Long>()
+    private var scanPruneRunnable: Runnable? = null
     private var isScanning = false
     private var gatt: BluetoothGatt? = null
     private var textCharacteristic: BluetoothGattCharacteristic? = null
     private var currentDevice: BluetoothDevice? = null
-    private var pendingBondDevice: BluetoothDevice? = null
+
+    // 独立于已配对投送通道的首次配对流程状态（仅存放于内存，绝不落盘）
+    private var pairingGatt: BluetoothGatt? = null
+    private var pairingTextCharacteristic: BluetoothGattCharacteristic? = null
+    private var pendingPairing: PendingPairingState? = null
+    private var pairingMtu: Int = 23
+    private var pairingHasStartedDiscovery = false
+    private var pairingConnectRunnable: Runnable? = null
+    private var pairingMtuTimeoutRunnable: Runnable? = null
+    private var pairingDiscoverTimeoutRunnable: Runnable? = null
+
+    // 多设备无感回连：非活跃候选已配对设备的底层 autoConnect=true 等待句柄
+    private val standbyAutoGatts = LinkedHashMap<String, BluetoothGatt>()
+    // 按设备地址维护的手动断开标记（大写 MAC），互不影响
+    private val manuallyDisconnectedAddresses = HashSet<String>()
 
     private var pendingWriteText: String? = null
     private var pendingWriteTotalBytes: Int = 0
@@ -68,7 +95,6 @@ class BleClientManager(
     private var cccdWriteRetries = 0
 
     private var receiverRegistered = false
-    private var userInitiatedDisconnect = false
     private var isAutoReconnecting = false
 
     private var pendingReconnectRunnable: Runnable? = null
@@ -79,6 +105,7 @@ class BleClientManager(
     private var btOnReconnectRunnable: Runnable? = null
 
     private var queuedSendText: String? = null
+    private var queuedSendTargetAddress: String? = null
     private var queuedSendTimeoutRunnable: Runnable? = null
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
@@ -91,25 +118,29 @@ class BleClientManager(
                 -> {
                     cancelBtOnReconnect()
                     val label = if (state == BluetoothAdapter.STATE_TURNING_OFF) "STATE_TURNING_OFF" else "STATE_OFF"
-                    if (gatt != null || isScanning || pendingReconnectRunnable != null || queuedSendText != null || isWriteInFlight()) {
+                    if (gatt != null || standbyAutoGatts.isNotEmpty() || pairingGatt != null ||
+                        isScanning || pendingReconnectRunnable != null || queuedSendText != null || isWriteInFlight()
+                    ) {
                         log("[蓝牙状态] 检测到系统蓝牙关闭 ($label)，主动清理旧 GATT 与挂起任务")
                     }
                     stopScan()
                     failInFlightWriteIfAny(STATUS_BLUETOOTH_OFF)
                     cancelQueuedSendAndNotify(STATUS_BLUETOOTH_OFF)
+                    closeStandbyAutoConnectGatts()
                     closeGattSafely()
+                    if (pendingPairing != null && !pendingPairing!!.isFailed) {
+                        failPendingPairing("蓝牙已关闭，配对已中断", canRetry = true)
+                    } else {
+                        closePairingGattOnly()
+                    }
                     notifyState("蓝牙已关闭", currentDevice)
                 }
                 BluetoothAdapter.STATE_ON -> {
                     log("[蓝牙状态] 检测到系统蓝牙已开启 (STATE_ON)")
-                    if (userInitiatedDisconnect) {
-                        log("[蓝牙状态] 此前为手动断开，不自动重建连接")
-                        return
-                    }
                     cancelBtOnReconnect()
                     val task = Runnable {
                         btOnReconnectRunnable = null
-                        if (!userInitiatedDisconnect && adapter?.isEnabled == true) {
+                        if (adapter?.isEnabled == true && !hasActivePairingInProgress()) {
                             log("[蓝牙状态] 蓝牙已就绪，重建 GATT 客户端登记并恢复静默回连...")
                             reconnectLastBondedSilent()
                         }
@@ -133,53 +164,86 @@ class BleClientManager(
 
             val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
             val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE)
-            if (!matchesTrackedDevice(device)) return
+            val matchesPending = matchesPendingPairingDevice(device)
+            if (!matchesPending && !matchesSavedOrActiveDevice(device)) return
 
             log("配对状态变化: ${device.name ?: device.address} | ${bondStateName(prevState)} -> ${bondStateName(state)}")
             updateDeviceBondInList(device.address, state)
 
-            when (state) {
-                BluetoothDevice.BOND_BONDING -> {
-                    notifyState("配对中（请在系统弹窗确认）", device)
-                }
-                BluetoothDevice.BOND_BONDED -> {
-                    saveLastBonded(device)
-                    currentDevice = device
-                    pendingBondDevice = null
-                    val activeGatt = gatt
-                    val ch = textCharacteristic
-                    if (activeGatt != null && ch != null && !isChannelReady) {
-                        log("系统配对完成 (BOND_BONDED)，继续开启 Notify 订阅...")
-                        cccdWriteRetries = 0
-                        enableNotifications(activeGatt, ch)
-                    } else if (activeGatt != null && ch == null) {
-                        if (isInitializing) {
-                            log("系统配对完成 (BOND_BONDED)，等待当前 L4 初始化完成...")
+            if (matchesPending) {
+                when (state) {
+                    BluetoothDevice.BOND_BONDING -> {
+                        updatePendingPairing(
+                            statusText = "配对中（请在手机与电脑弹窗确认）",
+                            isFailed = false,
+                            canRetry = false,
+                        )
+                    }
+                    BluetoothDevice.BOND_BONDED -> {
+                        SavedDeviceStore.upsert(prefs, device.address, device.name, makeActive = true)
+                        manuallyDisconnectedAddresses.remove(device.address.uppercase())
+                        val promotedGatt = pairingGatt
+                        val promotedChar = pairingTextCharacteristic
+                        val promotedMtu = pairingMtu
+                        clearPairingStateOnly()
+
+                        closeStandbyAutoConnectGatts()
+                        closeGattSafely()
+                        currentDevice = device
+                        if (promotedGatt != null) {
+                            gatt = promotedGatt
+                            currentMtu = promotedMtu
+                            textCharacteristic = promotedChar
+                            if (promotedChar != null) {
+                                log("系统配对完成 (BOND_BONDED)，已保存设备并继续开启 Notify 订阅...")
+                                cccdWriteRetries = 0
+                                enableNotifications(promotedGatt, promotedChar)
+                            } else {
+                                log("系统配对完成 (BOND_BONDED)，已保存设备并重新推进服务发现与订阅...")
+                                startL4Initialization(promotedGatt, fromAuto = false)
+                            }
                         } else {
-                            log("系统配对完成 (BOND_BONDED)，继续推进 L4 服务发现与订阅...")
-                            startL4Initialization(activeGatt, fromAuto = false)
+                            log("系统配对完成 (BOND_BONDED)，已保存设备并自动发起 GATT 建连...")
+                            connectGattInternal(device, autoConnect = false)
                         }
-                    } else if (activeGatt == null) {
-                        log("系统配对完成 (BOND_BONDED)，自动发起 GATT 建连...")
-                        connectGattInternal(device)
-                    } else {
-                        notifyState("已就绪（可双向收发）", device)
+                    }
+                    BluetoothDevice.BOND_NONE -> {
+                        if (prevState == BluetoothDevice.BOND_BONDING) {
+                            log("系统配对失败或被取消，关闭残留物理连接")
+                            failPendingPairing(
+                                "配对未完成，请检查电脑是否开启「当新的蓝牙设备要连接时通知我」",
+                                canRetry = true,
+                            )
+                            notifyState("配对未完成", device)
+                        }
                     }
                 }
+                return
+            }
+
+            // 已保存/已配对设备的系统配对状态变更
+            when (state) {
                 BluetoothDevice.BOND_NONE -> {
                     if (prevState == BluetoothDevice.BOND_BONDED) {
-                        pendingBondDevice = null
-                        log("检测到目标设备已在系统层取消配对 (BOND_BONDED -> BOND_NONE)，清理连接与历史配对记录")
-                        clearLastBonded()
-                        failInFlightWriteIfAny(STATUS_UNBONDED)
-                        cancelQueuedSendAndNotify(STATUS_UNBONDED)
-                        closeGattSafely()
-                        notifyState("已取消配对，请重新配对", device)
-                    } else if (prevState == BluetoothDevice.BOND_BONDING) {
-                        pendingBondDevice = null
-                        log("系统配对失败或被取消，关闭残留物理连接")
-                        closeGattSafely()
-                        notifyState("配对未完成", device)
+                        val addrKey = device.address.uppercase()
+                        manuallyDisconnectedAddresses.remove(addrKey)
+                        closeStandbyAutoGattFor(addrKey)
+                        val isActiveTarget = gatt?.device?.address.equals(device.address, ignoreCase = true) ||
+                            currentDevice?.address.equals(device.address, ignoreCase = true)
+                        log("检测到目标设备已在系统层取消配对 (BOND_BONDED -> BOND_NONE)，清理该设备记录: ${device.name ?: device.address}")
+                        removeSavedBondedRecord(device.address)
+                        if (isActiveTarget) {
+                            failInFlightWriteIfAny(STATUS_UNBONDED)
+                            cancelQueuedSendAndNotify(STATUS_UNBONDED)
+                            closeGattSafely()
+                            currentDevice = null
+                            notifyState("已取消配对，请重新配对", device)
+                        } else {
+                            notifyState(
+                                if (isChannelReady) "已就绪（可双向收发）" else "未连接",
+                                currentDevice,
+                            )
+                        }
                     }
                 }
             }
@@ -205,18 +269,28 @@ class BleClientManager(
                 bondState = device.bondState,
                 serviceDataHex = hex,
             )
-            val isNew = !discoveredMap.containsKey(device.address)
-            discoveredMap[device.address] = entry
-            if (isNew) {
-                log("发现目标设备: $name (${device.address}) | RSSI=${result.rssi} dBm | ${bondStateName(device.bondState)} | Data=$hex")
+            val seenAt = SystemClock.uptimeMillis()
+            val updateTask = Runnable {
+                if (!isScanning) return@Runnable
+                val isNew = !discoveredMap.containsKey(device.address)
+                discoveredMap[device.address] = entry
+                discoveredLastSeenMs[device.address] = seenAt
+                if (isNew) {
+                    log("发现目标设备: $name (${device.address}) | RSSI=${result.rssi} dBm | ${bondStateName(device.bondState)} | Data=$hex")
+                }
+                listener.onDevicesUpdated(discoveredMap.values.toList())
             }
-            mainHandler.post { listener.onDevicesUpdated(discoveredMap.values.toList()) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                updateTask.run()
+            } else {
+                mainHandler.post(updateTask)
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
+            cancelScanPrune()
             log("BLE 扫描失败, errorCode=$errorCode")
-            notifyState("扫描失败 ($errorCode)", currentDevice)
         }
     }
 
@@ -235,7 +309,7 @@ class BleClientManager(
                     failInFlightWriteIfAny(failStatus)
                     closeGattSafely()
 
-                    if (userInitiatedDisconnect) {
+                    if (isManuallyDisconnected(dev.address)) {
                         log("BLE 连接已手动断开 (${dev.name ?: dev.address})")
                         notifyState("已手动断开", dev)
                         return@post
@@ -258,11 +332,11 @@ class BleClientManager(
                     }
                     log("检测到非手动断连: $reasonLabel (${dev.name ?: dev.address})")
 
-                    if (dev.bondState == BluetoothDevice.BOND_BONDED) {
+                    if (dev.bondState == BluetoothDevice.BOND_BONDED && !isManuallyDisconnected(dev.address)) {
                         val delayMs = if (wasAutoWaiting) 2000L else 1000L
                         log("设备已配对 (BOND_BONDED)，${delayMs / 1000} 秒后切入 autoConnect=true 等待靠近自动回连...")
                         notifyState("超距/意外断开，等待靠近自动回连...", dev)
-                        scheduleAutoReconnect(dev, delayMs)
+                        scheduleAutoReconnectForCandidates(delayMs, preferredDevice = dev)
                     } else {
                         notifyState("连接断开 (status=$status)", dev)
                     }
@@ -315,36 +389,37 @@ class BleClientManager(
                 if (service == null) {
                     isInitializing = false
                     textCharacteristic = null
-                    log("未找到目标服务 0xFFF0（共发现 ${g.services.size} 个服务）")
-                    notifyState("未找到 0xFFF0 服务", g.device)
+                    log("未找到专用服务 (9f6a4c10-...)（共发现 ${g.services.size} 个服务）")
+                    if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
+                        closeGattSafely()
+                        notifyState("非无感互联设备，已断开", g.device)
+                    } else {
+                        notifyState("电脑端服务未就绪", g.device)
+                    }
                     return@post
                 }
                 val ch = service.getCharacteristic(BleConstants.CHAR_UUID)
                 if (ch == null) {
                     isInitializing = false
                     textCharacteristic = null
-                    log("找到 0xFFF0 服务，但缺少特征 0xFFF1")
-                    notifyState("缺少 0xFFF1 特征", g.device)
+                    log("找到专用服务，但缺少专用特征 (9f6a4c11-...)")
+                    if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
+                        closeGattSafely()
+                        notifyState("非无感互联设备，已断开", g.device)
+                    } else {
+                        notifyState("电脑端特征未就绪", g.device)
+                    }
                     return@post
                 }
                 textCharacteristic = ch
                 if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
-                    log("已发现 0xFFF0 / 0xFFF1，设备未配对，在当前 BLE 连接上发起系统配对 (createBond)...")
-                    pendingBondDevice = g.device
-                    notifyState("配对中（请在手机与电脑弹窗确认）", g.device)
-                    val started = g.device.createBond()
-                    if (!started) {
-                        log("createBond() 返回 false，尝试直接订阅以触发系统加密配对...")
-                        pendingBondDevice = null
-                        cccdWriteRetries = 0
-                        enableNotifications(g, ch)
-                    } else {
-                        isInitializing = false
-                    }
+                    log("检测到未配对设备进入投送通道，断开并交由配对流程处理")
+                    closeGattSafely()
+                    notifyState("设备未配对", g.device)
                     return@post
                 }
 
-                log("已发现 0xFFF0 / 0xFFF1，设备已配对 (BOND_BONDED)，免确认直接开启 Notify 订阅...")
+                log("已发现专用 128-bit 服务与特征，设备已配对 (BOND_BONDED)，免确认直接开启 Notify 订阅...")
                 cccdWriteRetries = 0
                 enableNotifications(g, ch)
             }
@@ -527,6 +602,88 @@ class BleClientManager(
 
     fun isBluetoothEnabled(): Boolean = adapter?.isEnabled == true
 
+    fun getSavedDevices(): List<SavedDevice> {
+        val btAdapter = adapter
+        if (btAdapter != null && btAdapter.isEnabled) {
+            val bondedAddrs = btAdapter.bondedDevices?.map { it.address }?.toSet()
+            if (bondedAddrs != null) {
+                return SavedDeviceStore.pruneUnbonded(prefs, bondedAddrs)
+            }
+        }
+        return SavedDeviceStore.loadAll(prefs)
+    }
+
+    fun getPendingPairing(): PendingPairingState? = pendingPairing
+
+    fun isDeviceSaved(address: String): Boolean =
+        getSavedDevices().any { it.address.equals(address, ignoreCase = true) }
+
+    fun getActiveSavedAddress(): String? = SavedDeviceStore.getActiveAddress(prefs)
+
+    /**
+     * 切换到应用已保存列表中的指定已配对设备并建连：
+     * - 仅允许连接系统已配对 (BOND_BONDED) 的设备，绝不对未配对设备执行写入保存；
+     * - 若该设备当前已就绪，保持连接不变；
+     * - 否则切换活跃目标并断开旧设备连接，向新设备发起建连。
+     */
+    fun connectSavedDevice(address: String): Boolean {
+        val btAdapter = adapter
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            log("蓝牙未开启，无法切换并连接设备")
+            return false
+        }
+        val savedList = getSavedDevices()
+        val saved = savedList.firstOrNull { it.address.equals(address, ignoreCase = true) }
+        if (isChannelReady() && gatt?.device?.address.equals(address, ignoreCase = true)) {
+            if (gatt?.device?.bondState == BluetoothDevice.BOND_BONDED) {
+                SavedDeviceStore.upsert(prefs, address, gatt?.device?.name ?: saved?.name, makeActive = true)
+            }
+            log("目标设备已就绪，无需重复连接: ${saved?.name ?: address}")
+            return true
+        }
+        val bonded = btAdapter.bondedDevices?.toList().orEmpty()
+        val matched = bonded.firstOrNull { it.address.equals(address, ignoreCase = true) }
+            ?: saved?.let { s -> bonded.firstOrNull { it.name == s.name } }
+        if (matched == null || matched.bondState != BluetoothDevice.BOND_BONDED) {
+            log("目标设备未在系统蓝牙中完成配对，拒绝直接连接并清理残留记录: $address")
+            SavedDeviceStore.remove(prefs, address)
+            notifyState(if (isChannelReady) "已就绪（可双向收发）" else "未连接", currentDevice)
+            return false
+        }
+        manuallyDisconnectedAddresses.remove(matched.address.uppercase())
+        SavedDeviceStore.upsert(prefs, matched.address, matched.name ?: saved?.name, makeActive = true)
+        log("切换目标设备: ${matched.name ?: saved?.name ?: matched.address} (${matched.address})，发起连接...")
+        connectOrPair(matched)
+        return true
+    }
+
+    /**
+     * 仅从应用维护的「已配对设备」列表中移除记录（不影响 Android 系统蓝牙配对表）；
+     * 若移除的是当前活跃设备，同步断开其 GATT 连接。
+     */
+    fun removeSavedDevice(address: String) {
+        val addrKey = address.uppercase()
+        val wasActive = currentDevice?.address.equals(address, ignoreCase = true) ||
+            gatt?.device?.address.equals(address, ignoreCase = true)
+        manuallyDisconnectedAddresses.remove(addrKey)
+        closeStandbyAutoGattFor(addrKey)
+        SavedDeviceStore.remove(prefs, address)
+        log("已从应用已配对列表中移除设备: $address")
+        if (wasActive) {
+            stopScan()
+            cancelBtOnReconnect()
+            cancelQueuedSend()
+            closeGattSafely()
+            currentDevice = null
+            notifyState("未连接", null)
+        } else {
+            notifyState(
+                if (isChannelReady) "已就绪（可双向收发）" else "未连接",
+                currentDevice,
+            )
+        }
+    }
+
     fun isChannelReady(): Boolean {
         val g = gatt ?: return false
         return isChannelReady && textCharacteristic != null && isPhysicallyConnected(g.device)
@@ -548,17 +705,19 @@ class BleClientManager(
             return
         }
         discoveredMap.clear()
+        discoveredLastSeenMs.clear()
         mainHandler.post { listener.onDevicesUpdated(emptyList()) }
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
         scanner.startScan(null, settings, scanCallback)
         isScanning = true
-        log("开始扫描 0xFFF0 广播设备...")
-        notifyState("扫描中...", currentDevice)
+        scheduleScanPrune()
+        log("开始扫描专用 128-bit UUID 广播设备...")
     }
 
     fun stopScan() {
+        cancelScanPrune()
         if (!isScanning) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
@@ -566,29 +725,140 @@ class BleClientManager(
         }
         isScanning = false
         log("已停止 BLE 扫描")
-        if (!isChannelReady) {
-            notifyState("已停止扫描", currentDevice)
+    }
+
+    private fun scheduleScanPrune() {
+        cancelScanPrune()
+        val task = object : Runnable {
+            override fun run() {
+                if (!isScanning) {
+                    scanPruneRunnable = null
+                    return
+                }
+                val now = SystemClock.uptimeMillis()
+                val removedNames = mutableListOf<String>()
+                val iterator = discoveredMap.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (addr, dev) = iterator.next()
+                    val lastSeen = discoveredLastSeenMs[addr] ?: 0L
+                    if (now - lastSeen >= SCAN_STALE_TIMEOUT_MS) {
+                        iterator.remove()
+                        discoveredLastSeenMs.remove(addr)
+                        removedNames.add("${dev.name} ($addr)")
+                    }
+                }
+                if (removedNames.isNotEmpty()) {
+                    log("扫描列表移除超时未广播设备: ${removedNames.joinToString()}")
+                    listener.onDevicesUpdated(discoveredMap.values.toList())
+                }
+                if (isScanning) {
+                    mainHandler.postDelayed(this, SCAN_PRUNE_CHECK_MS)
+                }
+            }
         }
+        scanPruneRunnable = task
+        mainHandler.postDelayed(task, SCAN_PRUNE_CHECK_MS)
+    }
+
+    private fun cancelScanPrune() {
+        scanPruneRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanPruneRunnable = null
     }
 
     fun connectOrPair(device: BluetoothDevice) {
         stopScan()
-        cancelPendingConnectOrPair()
-        userInitiatedDisconnect = false
-        currentDevice = device
         val bondState = device.bondState
         if (bondState == BluetoothDevice.BOND_BONDED) {
+            cancelPendingConnectOrPair()
+            manuallyDisconnectedAddresses.remove(device.address.uppercase())
+            closeStandbyAutoConnectGatts()
+            cancelQueuedSendIfTargetMismatch(device.address)
+            currentDevice = device
             log("目标设备已配对 (BOND_BONDED)，免确认直接建连: ${device.name ?: device.address}")
-        } else {
-            log("目标设备未配对 (${bondStateName(bondState)})，先建立 BLE 连接再触发系统配对: ${device.name ?: device.address}")
-        }
-        val task = Runnable {
-            pendingConnectOrPairRunnable = null
-            if (!userInitiatedDisconnect) {
-                connectGattInternal(device)
+            val task = Runnable {
+                pendingConnectOrPairRunnable = null
+                if (!isManuallyDisconnected(device.address)) {
+                    connectGattInternal(device, autoConnect = false)
+                }
             }
+            pendingConnectOrPairRunnable = task
+            mainHandler.postDelayed(task, 200L)
+        } else {
+            log("目标设备未配对 (${bondStateName(bondState)})，启动独立配对流程: ${device.name ?: device.address}")
+            startPairingFlow(device)
         }
-        pendingConnectOrPairRunnable = task
+    }
+
+    fun retryPairing(): Boolean {
+        val current = pendingPairing ?: return false
+        if (adapter?.isEnabled != true) {
+            log("[配对重试] 蓝牙未开启，无法重试配对")
+            failPendingPairing("蓝牙未开启，请先开启系统蓝牙后重试", canRetry = true)
+            return false
+        }
+        log("[配对重试] 重新发起配对: ${current.name} (${current.address})")
+        startPairingFlow(current.device)
+        return true
+    }
+
+    fun cancelPairing() {
+        val prev = pendingPairing
+        clearPairingStateOnly()
+        if (prev != null) {
+            log("[配对取消] 已取消待配对设备: ${prev.name} (${prev.address})")
+        }
+        if (gatt == null && adapter?.isEnabled == true) {
+            reconnectLastBondedSilent()
+        }
+    }
+
+    private fun startPairingFlow(device: BluetoothDevice) {
+        if (adapter?.isEnabled != true) {
+            pendingPairing = PendingPairingState(
+                device = device,
+                address = device.address,
+                name = device.name ?: device.address,
+                statusText = "蓝牙未开启，请先开启系统蓝牙",
+                isFailed = true,
+                canRetry = true,
+            )
+            emitPendingPairingChanged()
+            return
+        }
+        // 配对流程独立于已配对通道：暂停待命自动回连，但绝不修改已配对设备的手动断开状态与发送队列
+        closeStandbyAutoConnectGatts()
+        closePairingGattOnly()
+        cancelPairingConnect()
+
+        pendingPairing = PendingPairingState(
+            device = device,
+            address = device.address,
+            name = device.name ?: device.address,
+            statusText = "正在连接并校验设备服务...",
+            isFailed = false,
+            canRetry = false,
+        )
+        emitPendingPairingChanged()
+
+        val task = Runnable {
+            pairingConnectRunnable = null
+            val activePending = pendingPairing ?: return@Runnable
+            if (!activePending.address.equals(device.address, ignoreCase = true) || activePending.isFailed) {
+                return@Runnable
+            }
+            val newGatt = try {
+                device.connectGatt(context, false, pairingGattCallback, BluetoothDevice.TRANSPORT_LE)
+            } catch (e: RuntimeException) {
+                log("[配对流程] connectGatt 抛出异常(${e.javaClass.simpleName}): ${e.message}")
+                null
+            }
+            if (newGatt == null) {
+                failPendingPairing("无法建立配对连接，请重试", canRetry = true)
+                return@Runnable
+            }
+            pairingGatt = newGatt
+        }
+        pairingConnectRunnable = task
         mainHandler.postDelayed(task, 200L)
     }
 
@@ -611,13 +881,18 @@ class BleClientManager(
 
     /**
      * 静默自动建连（幂等）：供保活服务启动后与蓝牙重开后调用。
-     * 若通道真实就绪或已有活跃/挂起中的 GATT 对象，则不做打断；
-     * 若检测到假就绪则先清理旧对象，再挂起 autoConnect=true 静默建连。
+     * - 存在进行中的新设备配对流程时直接跳过，避免串台；
+     * - 若通道真实就绪或已有活跃/挂起中的 GATT 对象，则不做打断；
+     * - 若无活跃连接，则对全部未手动断开的已配对电脑同时挂起底层 autoConnect=true 等待。
      */
     fun reconnectLastBondedSilent(): Boolean {
         val btAdapter = adapter
         if (btAdapter == null || !btAdapter.isEnabled) {
             log("[静默建连] 蓝牙未开启，跳过自动建连")
+            return false
+        }
+        if (hasActivePairingInProgress()) {
+            log("[静默建连] 当前存在新设备配对流程，跳过后台自动回连")
             return false
         }
         val activeGatt = gatt
@@ -630,25 +905,22 @@ class BleClientManager(
                 return true
             }
         }
-        val matched = findLastBondedDevice(btAdapter)
-        if (matched == null) {
-            log("[静默建连] 未找到历史已配对目标设备，等待用户首次配对")
-            return false
-        }
-        currentDevice = matched
-        log("[静默建连] 命中已配对设备: ${matched.name ?: "(未命名)"} (${matched.address})，挂起 autoConnect=true 静默建连")
-        connectGattInternal(matched, autoConnect = true)
-        return true
+        return startAutoConnectForCandidates(btAdapter, preferredDevice = null)
     }
 
     /**
      * 串行建连并投送：
-     * - 通道已就绪：走双保险校验并直接发送（或在途排队续发）；若拦截到假就绪则清脏并无缝转入直连补发；
-     * - 物理链路已连但未就绪：复用物理链路等待/重启 L4 初始化，不强拆连接；
-     * - 通道未连接：暂存待发文本并发起 5 秒直连 (autoConnect=false)，超时退回后台 autoConnect=true。
+     * - 若传入 targetAddress（前台卡片投送），严格绑定该目标设备，未配对直接失败，绝不转投其他电脑；
+     * - 若未传入 targetAddress（快捷磁贴投送），优先使用当前已就绪通道，未就绪时按活跃优先尝试已配对设备。
      */
-    fun sendTextOrConnectAndSend(text: String, connectTimeoutMs: Long = 5000L): Boolean {
-        if (isChannelReady && gatt != null && textCharacteristic != null) {
+    fun sendTextOrConnectAndSend(
+        text: String,
+        connectTimeoutMs: Long = 5000L,
+        targetAddress: String? = null,
+    ): Boolean {
+        val currentReadyMatch = isChannelReady && gatt != null && textCharacteristic != null &&
+            (targetAddress == null || gatt?.device?.address.equals(targetAddress, ignoreCase = true))
+        if (currentReadyMatch) {
             val status = sendTextWithResult(text)
             if (status == STATUS_SUCCESS) return true
             if (!isBrokenLinkWriteStatus(status)) {
@@ -664,26 +936,35 @@ class BleClientManager(
             log("[串行投送] 蓝牙未开启，无法建连投送")
             return false
         }
-        val matched = findLastBondedDevice(btAdapter)
-        if (matched == null) {
-            log("[串行投送] 未找到历史已配对电脑，请先在主界面配对")
+        val matched = if (targetAddress != null) {
+            findBondedDeviceByAddress(btAdapter, targetAddress)
+        } else {
+            findLastBondedDevice(btAdapter)
+        }
+        if (matched == null || matched.bondState != BluetoothDevice.BOND_BONDED) {
+            log("[串行投送] 未找到已配对目标电脑 (target=${targetAddress ?: "auto"})，请先完成配对")
             return false
         }
 
+        manuallyDisconnectedAddresses.remove(matched.address.uppercase())
         cancelQueuedSend()
         queuedSendText = text
+        queuedSendTargetAddress = matched.address
         currentDevice = matched
         val payloadBytes = text.toByteArray(Charsets.UTF_8).size
         val timeoutTask = Runnable {
             val expired = queuedSendText ?: return@Runnable
             queuedSendText = null
+            queuedSendTargetAddress = null
             queuedSendTimeoutRunnable = null
             log("[串行投送] 直连/初始化超时 (${connectTimeoutMs}ms)，放弃本次投送并退回后台 autoConnect=true")
             mainHandler.post { listener.onMessageSent(expired, payloadBytes, false, STATUS_CONNECT_TIMEOUT) }
-            if (!isChannelReady && !userInitiatedDisconnect && adapter?.isEnabled == true) {
+            if (!isChannelReady && !isManuallyDisconnected(matched.address) &&
+                !hasActivePairingInProgress() && adapter?.isEnabled == true
+            ) {
                 val activeGatt = gatt
                 if (activeGatt == null || (!isPhysicallyConnected(activeGatt.device) && !isAutoReconnecting)) {
-                    connectGattInternal(matched, autoConnect = true)
+                    startAutoConnectForCandidates(btAdapter, preferredDevice = matched)
                 }
             }
         }
@@ -704,31 +985,46 @@ class BleClientManager(
             return true
         }
 
+        closeStandbyAutoConnectGatts()
         log("[串行投送] 通道未就绪，暂存剪贴板 ($payloadBytes B) 并发起立即直连 (autoConnect=false)...")
         connectGattInternal(matched, autoConnect = false)
         return true
     }
 
-    fun sendText(text: String): Boolean {
+    fun sendText(text: String, targetAddress: String? = null): Boolean {
+        if (targetAddress != null && !gatt?.device?.address.equals(targetAddress, ignoreCase = true)) {
+            log("[发送拒绝] 当前活跃通道与目标设备不一致 (target=$targetAddress)")
+            return false
+        }
         val status = sendTextWithResult(text)
         if (status == STATUS_SUCCESS) return true
         if (isBrokenLinkWriteStatus(status)) {
             val btAdapter = adapter
-            if (!userInitiatedDisconnect && btAdapter != null && btAdapter.isEnabled) {
-                findLastBondedDevice(btAdapter)?.let { scheduleAutoReconnect(it, 1000L) }
+            val targetDev = gatt?.device ?: currentDevice
+            val manuallyDisconnected = targetDev != null && isManuallyDisconnected(targetDev.address)
+            if (!manuallyDisconnected && !hasActivePairingInProgress() && btAdapter != null && btAdapter.isEnabled) {
+                scheduleAutoReconnectForCandidates(1000L, preferredDevice = targetDev)
             }
         }
         return false
     }
 
-    fun disconnect() {
+    fun disconnect(targetAddress: String? = null) {
         stopScan()
         cancelBtOnReconnect()
+        val addrToDisconnect = targetAddress ?: gatt?.device?.address ?: currentDevice?.address
+        if (addrToDisconnect != null) {
+            manuallyDisconnectedAddresses.add(addrToDisconnect.uppercase())
+            closeStandbyAutoGattFor(addrToDisconnect.uppercase())
+        }
+        if (targetAddress != null && !gatt?.device?.address.equals(targetAddress, ignoreCase = true)) {
+            log("已标记设备为手动断开: $targetAddress")
+            return
+        }
         cancelQueuedSend()
-        userInitiatedDisconnect = true
-        pendingBondDevice = null
         val wasAutoWaiting = isAutoReconnecting
         val hadGatt = gatt != null
+        val disconnectedDevice = gatt?.device ?: currentDevice
         closeGattSafely()
         if (hadGatt) {
             if (wasAutoWaiting) {
@@ -736,14 +1032,19 @@ class BleClientManager(
             } else {
                 log("主动断开 BLE 连接（不触发自动回连）...")
             }
-            notifyState("已手动断开", currentDevice)
+            notifyState("已手动断开", disconnectedDevice)
         } else {
             log("当前无活跃连接")
         }
     }
 
     fun release() {
-        disconnect()
+        stopScan()
+        cancelBtOnReconnect()
+        cancelQueuedSend()
+        clearPairingStateOnly()
+        closeStandbyAutoConnectGatts()
+        closeGattSafely()
         if (receiverRegistered) {
             try {
                 context.unregisterReceiver(bondReceiver)
@@ -944,9 +1245,499 @@ class BleClientManager(
         val dev = g.device
         failInFlightWriteIfAny(STATUS_ERROR_DEVICE_NOT_CONNECTED)
         closeGattSafely()
-        if (!userInitiatedDisconnect && adapter?.isEnabled == true && dev.bondState == BluetoothDevice.BOND_BONDED) {
-            scheduleAutoReconnect(dev, 1000L)
+        if (!isManuallyDisconnected(dev.address) && !hasActivePairingInProgress() &&
+            adapter?.isEnabled == true && dev.bondState == BluetoothDevice.BOND_BONDED
+        ) {
+            scheduleAutoReconnectForCandidates(1000L, preferredDevice = dev)
         }
+    }
+
+    private val pairingGattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g === gatt) {
+                gattCallback.onConnectionStateChange(g, status, newState)
+                return
+            }
+            mainHandler.post {
+                if (g === gatt) {
+                    gattCallback.onConnectionStateChange(g, status, newState)
+                    return@post
+                }
+                if (g !== pairingGatt) {
+                    closeDetachedGattSafely(g)
+                    return@post
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    val dev = g.device
+                    closePairingGattOnly()
+                    val activePending = pendingPairing
+                    if (activePending != null && !activePending.isFailed && dev.bondState != BluetoothDevice.BOND_BONDED) {
+                        log("[配对流程] 连接断开 (status=$status): ${dev.name ?: dev.address}")
+                        failPendingPairing(
+                            "连接断开或配对超时 (status=$status)，请检查电脑是否开启「当新的蓝牙设备要连接时通知我」",
+                            canRetry = true,
+                        )
+                    }
+                    return@post
+                }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    pairingHasStartedDiscovery = false
+                    pairingMtu = 23
+                    updatePendingPairing("已建连，正在协商并校验服务...", isFailed = false, canRetry = false)
+                    val mtuRequested = try {
+                        g.requestMtu(BleConstants.REQUESTED_MTU)
+                    } catch (_: RuntimeException) {
+                        false
+                    }
+                    if (!mtuRequested) {
+                        proceedPairingDiscoverServices(g)
+                    } else {
+                        cancelPairingMtuTimeout()
+                        val timeout = Runnable {
+                            pairingMtuTimeoutRunnable = null
+                            if (g === pairingGatt && !pairingHasStartedDiscovery) {
+                                proceedPairingDiscoverServices(g)
+                            }
+                        }
+                        pairingMtuTimeoutRunnable = timeout
+                        mainHandler.postDelayed(timeout, MTU_TIMEOUT_MS)
+                    }
+                }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g === gatt) {
+                gattCallback.onMtuChanged(g, mtu, status)
+                return
+            }
+            mainHandler.post {
+                if (g === gatt) {
+                    gattCallback.onMtuChanged(g, mtu, status)
+                    return@post
+                }
+                if (g !== pairingGatt) {
+                    closeDetachedGattSafely(g)
+                    return@post
+                }
+                cancelPairingMtuTimeout()
+                pairingMtu = mtu
+                if (!pairingHasStartedDiscovery) {
+                    proceedPairingDiscoverServices(g)
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g === gatt) {
+                gattCallback.onServicesDiscovered(g, status)
+                return
+            }
+            mainHandler.post {
+                if (g === gatt) {
+                    gattCallback.onServicesDiscovered(g, status)
+                    return@post
+                }
+                if (g !== pairingGatt) {
+                    closeDetachedGattSafely(g)
+                    return@post
+                }
+                cancelPairingDiscoverTimeout()
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("[配对流程] 服务发现失败 (status=$status)，断开连接")
+                    failPendingPairing("服务发现失败 (status=$status)，请重试", canRetry = true)
+                    return@post
+                }
+                val service = g.getService(BleConstants.SERVICE_UUID)
+                val ch = service?.getCharacteristic(BleConstants.CHAR_UUID)
+                if (service == null || ch == null) {
+                    log("[配对流程] 未发现无感互联专用服务/特征，直接断开且不发起配对: ${g.device.name ?: g.device.address}")
+                    failPendingPairing("该设备未提供无感互联专用服务，已自动断开", canRetry = false)
+                    return@post
+                }
+                pairingTextCharacteristic = ch
+                if (g.device.bondState == BluetoothDevice.BOND_BONDED) {
+                    // 极少数场景：系统层面在连接过程中已完成绑定
+                    SavedDeviceStore.upsert(prefs, g.device.address, g.device.name, makeActive = true)
+                    manuallyDisconnectedAddresses.remove(g.device.address.uppercase())
+                    val promotedGatt = pairingGatt
+                    val promotedMtu = pairingMtu
+                    clearPairingStateOnly()
+                    closeStandbyAutoConnectGatts()
+                    closeGattSafely()
+                    currentDevice = g.device
+                    if (promotedGatt != null) {
+                        gatt = promotedGatt
+                        currentMtu = promotedMtu
+                        textCharacteristic = ch
+                        cccdWriteRetries = 0
+                        enableNotifications(promotedGatt, ch)
+                    }
+                    return@post
+                }
+                log("[配对流程] 专用 128-bit 服务校验通过，发起系统配对 (createBond)...")
+                updatePendingPairing("配对中（请在手机与电脑弹窗确认）", isFailed = false, canRetry = false)
+                val started = try {
+                    g.device.createBond()
+                } catch (e: RuntimeException) {
+                    log("[配对流程] createBond 异常: ${e.message}")
+                    false
+                }
+                if (!started) {
+                    log("[配对流程] createBond() 返回 false，请重试或检查系统蓝牙状态")
+                    failPendingPairing(
+                        "发起系统配对失败，请检查电脑是否开启「当新的蓝牙设备要连接时通知我」",
+                        canRetry = true,
+                    )
+                }
+            }
+        }
+
+        override fun onServiceChanged(g: BluetoothGatt) {
+            if (g === gatt) gattCallback.onServiceChanged(g)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (g === gatt) gattCallback.onDescriptorWrite(g, descriptor, status)
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (g === gatt) gattCallback.onCharacteristicChanged(g, characteristic, value)
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            if (g === gatt) {
+                @Suppress("DEPRECATION")
+                gattCallback.onCharacteristicChanged(g, characteristic)
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            if (g === gatt) gattCallback.onCharacteristicWrite(g, characteristic, status)
+        }
+    }
+
+    private val standbyGattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g === gatt) {
+                gattCallback.onConnectionStateChange(g, status, newState)
+                return
+            }
+            mainHandler.post {
+                if (g === gatt) {
+                    gattCallback.onConnectionStateChange(g, status, newState)
+                    return@post
+                }
+                val addrKey = g.device.address.uppercase()
+                if (standbyAutoGatts[addrKey] !== g) {
+                    closeDetachedGattSafely(g)
+                    return@post
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    log("[多设备待命] 候选设备 ${g.device.name ?: addrKey} 链路未建立/断开 (status=$status)，继续低功耗等待")
+                    return@post
+                }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (hasActivePairingInProgress() || adapter?.isEnabled != true || isManuallyDisconnected(addrKey)) {
+                        closeStandbyAutoGattFor(addrKey)
+                        return@post
+                    }
+                    // 该候选设备率先进入范围并连上：晋升为主通道并关闭其他待命句柄
+                    standbyAutoGatts.remove(addrKey)
+                    closeStandbyAutoConnectGatts()
+                    closeGattSafely()
+                    gatt = g
+                    currentDevice = g.device
+                    isAutoReconnecting = false
+                    if (g.device.bondState == BluetoothDevice.BOND_BONDED) {
+                        SavedDeviceStore.upsert(prefs, g.device.address, g.device.name, makeActive = true)
+                    }
+                    log("[多设备无感回连] 候选设备 ${g.device.name ?: addrKey} 率先进入范围，切换为当前活跃连接")
+                    startL4Initialization(g, fromAuto = true)
+                }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g === gatt) gattCallback.onMtuChanged(g, mtu, status)
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g === gatt) gattCallback.onServicesDiscovered(g, status)
+        }
+
+        override fun onServiceChanged(g: BluetoothGatt) {
+            if (g === gatt) gattCallback.onServiceChanged(g)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (g === gatt) gattCallback.onDescriptorWrite(g, descriptor, status)
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (g === gatt) gattCallback.onCharacteristicChanged(g, characteristic, value)
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            if (g === gatt) {
+                @Suppress("DEPRECATION")
+                gattCallback.onCharacteristicChanged(g, characteristic)
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            if (g === gatt) gattCallback.onCharacteristicWrite(g, characteristic, status)
+        }
+    }
+
+    private fun proceedPairingDiscoverServices(g: BluetoothGatt) {
+        if (g !== pairingGatt) return
+        cancelPairingMtuTimeout()
+        cancelPairingDiscoverTimeout()
+        pairingHasStartedDiscovery = true
+        updatePendingPairing("正在校验无感互联专用服务...", isFailed = false, canRetry = false)
+        val started = try {
+            g.discoverServices()
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (!started) {
+            failPendingPairing("启动服务发现失败，请重试", canRetry = true)
+            return
+        }
+        val timeout = Runnable {
+            pairingDiscoverTimeoutRunnable = null
+            if (g === pairingGatt && pendingPairing?.isFailed == false) {
+                log("[配对流程] 服务发现超时 (${SERVICE_DISCOVER_TIMEOUT_MS}ms)，断开连接")
+                failPendingPairing("校验服务超时，请重试", canRetry = true)
+            }
+        }
+        pairingDiscoverTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, SERVICE_DISCOVER_TIMEOUT_MS)
+    }
+
+    private fun updatePendingPairing(statusText: String, isFailed: Boolean, canRetry: Boolean) {
+        val current = pendingPairing ?: return
+        pendingPairing = current.copy(
+            statusText = statusText,
+            isFailed = isFailed,
+            canRetry = canRetry,
+        )
+        emitPendingPairingChanged()
+    }
+
+    private fun failPendingPairing(reason: String, canRetry: Boolean) {
+        closePairingGattOnly()
+        cancelPairingConnect()
+        val current = pendingPairing ?: return
+        pendingPairing = current.copy(
+            statusText = reason,
+            isFailed = true,
+            canRetry = canRetry,
+        )
+        emitPendingPairingChanged()
+    }
+
+    private fun clearPairingStateOnly() {
+        cancelPairingConnect()
+        cancelPairingMtuTimeout()
+        cancelPairingDiscoverTimeout()
+        pairingGatt = null
+        pairingTextCharacteristic = null
+        pairingMtu = 23
+        pairingHasStartedDiscovery = false
+        val hadPending = pendingPairing != null
+        pendingPairing = null
+        if (hadPending) {
+            emitPendingPairingChanged()
+        }
+    }
+
+    private fun closePairingGattOnly() {
+        cancelPairingMtuTimeout()
+        cancelPairingDiscoverTimeout()
+        pairingTextCharacteristic = null
+        pairingMtu = 23
+        pairingHasStartedDiscovery = false
+        val old = pairingGatt
+        pairingGatt = null
+        if (old != null) {
+            try {
+                old.disconnect()
+            } catch (_: Exception) {
+            }
+            try {
+                old.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun cancelPairingConnect() {
+        pairingConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pairingConnectRunnable = null
+    }
+
+    private fun cancelPairingMtuTimeout() {
+        pairingMtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pairingMtuTimeoutRunnable = null
+    }
+
+    private fun cancelPairingDiscoverTimeout() {
+        pairingDiscoverTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pairingDiscoverTimeoutRunnable = null
+    }
+
+    private fun emitPendingPairingChanged() {
+        val snapshot = pendingPairing
+        mainHandler.post { listener.onPendingPairingChanged(snapshot) }
+    }
+
+    private fun hasActivePairingInProgress(): Boolean {
+        val p = pendingPairing ?: return false
+        return !p.isFailed
+    }
+
+    private fun isManuallyDisconnected(address: String?): Boolean {
+        if (address.isNullOrBlank()) return false
+        return manuallyDisconnectedAddresses.contains(address.uppercase())
+    }
+
+    private fun closeStandbyAutoGattFor(addrUpper: String) {
+        val old = standbyAutoGatts.remove(addrUpper) ?: return
+        try {
+            old.disconnect()
+        } catch (_: Exception) {
+        }
+        try {
+            old.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeStandbyAutoConnectGatts() {
+        if (standbyAutoGatts.isEmpty()) return
+        val copy = standbyAutoGatts.values.toList()
+        standbyAutoGatts.clear()
+        for (g in copy) {
+            try {
+                g.disconnect()
+            } catch (_: Exception) {
+            }
+            try {
+                g.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun collectAutoReconnectCandidates(
+        btAdapter: BluetoothAdapter,
+        preferredDevice: BluetoothDevice?,
+    ): List<BluetoothDevice> {
+        val bonded = btAdapter.bondedDevices?.toList().orEmpty()
+        if (bonded.isEmpty()) return emptyList()
+
+        val result = ArrayList<BluetoothDevice>()
+        val seen = HashSet<String>()
+
+        fun tryAdd(dev: BluetoothDevice?) {
+            if (dev == null || dev.bondState != BluetoothDevice.BOND_BONDED) return
+            val key = dev.address.uppercase()
+            if (isManuallyDisconnected(key)) return
+            if (seen.add(key)) {
+                result.add(dev)
+            }
+        }
+
+        if (preferredDevice != null) {
+            val resolvedPreferred = bonded.firstOrNull { it.address.equals(preferredDevice.address, ignoreCase = true) }
+                ?: preferredDevice
+            tryAdd(resolvedPreferred)
+        }
+        val activeAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
+        if (!activeAddr.isNullOrBlank()) {
+            tryAdd(bonded.firstOrNull { it.address.equals(activeAddr, ignoreCase = true) })
+        }
+        for (saved in getSavedDevices()) {
+            val hit = bonded.firstOrNull { it.address.equals(saved.address, ignoreCase = true) }
+                ?: bonded.firstOrNull { it.name == saved.name }
+            tryAdd(hit)
+        }
+        return result
+    }
+
+    private fun startAutoConnectForCandidates(
+        btAdapter: BluetoothAdapter,
+        preferredDevice: BluetoothDevice?,
+    ): Boolean {
+        val candidates = collectAutoReconnectCandidates(btAdapter, preferredDevice)
+        if (candidates.isEmpty()) {
+            log("[静默建连] 未找到可自动回连的已配对电脑（未配对或均已手动断开）")
+            return false
+        }
+        closeStandbyAutoConnectGatts()
+        val primary = candidates.first()
+        currentDevice = primary
+        log("[静默建连] 命中 ${candidates.size} 台已配对候选电脑，主等待=${primary.name ?: primary.address}")
+        connectGattInternal(primary, autoConnect = true)
+
+        for (i in 1 until candidates.size) {
+            val extra = candidates[i]
+            val addrKey = extra.address.uppercase()
+            val extraGatt = try {
+                extra.connectGatt(context, true, standbyGattCallback, BluetoothDevice.TRANSPORT_LE)
+            } catch (e: RuntimeException) {
+                log("[多设备待命] 为 ${extra.name ?: addrKey} 挂起 autoConnect=true 异常: ${e.message}")
+                null
+            }
+            if (extraGatt != null) {
+                standbyAutoGatts[addrKey] = extraGatt
+                log("[多设备待命] 已同步挂起底层 autoConnect=true 等待: ${extra.name ?: addrKey}")
+            }
+        }
+        return true
+    }
+
+    private fun scheduleAutoReconnectForCandidates(delayMs: Long, preferredDevice: BluetoothDevice?) {
+        cancelPendingReconnect()
+        val runnable = Runnable {
+            pendingReconnectRunnable = null
+            if (hasActivePairingInProgress()) return@Runnable
+            val btAdapter = adapter
+            if (btAdapter == null || !btAdapter.isEnabled) {
+                log("蓝牙未开启，暂停自动回连")
+                notifyState("蓝牙已关闭", preferredDevice ?: currentDevice)
+                return@Runnable
+            }
+            startAutoConnectForCandidates(btAdapter, preferredDevice)
+        }
+        pendingReconnectRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun closeGattSafely() {
@@ -994,7 +1785,6 @@ class BleClientManager(
             return
         }
         closeGattSafely()
-        userInitiatedDisconnect = false
         isAutoReconnecting = autoConnect
         if (autoConnect) {
             log("已挂起系统底层自动回连 (autoConnect=true)，等待 ${device.name ?: device.address} 回到信号范围...")
@@ -1015,22 +1805,6 @@ class BleClientManager(
             return
         }
         gatt = newGatt
-    }
-
-    private fun scheduleAutoReconnect(device: BluetoothDevice, delayMs: Long) {
-        cancelPendingReconnect()
-        val runnable = Runnable {
-            pendingReconnectRunnable = null
-            if (userInitiatedDisconnect) return@Runnable
-            if (adapter?.isEnabled != true) {
-                log("蓝牙未开启，暂停自动回连")
-                notifyState("蓝牙已关闭", device)
-                return@Runnable
-            }
-            connectGattInternal(device, autoConnect = true)
-        }
-        pendingReconnectRunnable = runnable
-        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun scheduleInitRetry(action: () -> Unit) {
@@ -1081,6 +1855,13 @@ class BleClientManager(
 
     private fun flushQueuedSendIfAny() {
         val pending = queuedSendText ?: return
+        val expectedTarget = queuedSendTargetAddress
+        val actualAddr = gatt?.device?.address
+        if (expectedTarget != null && actualAddr != null && !actualAddr.equals(expectedTarget, ignoreCase = true)) {
+            log("[串行投送] 当前就绪设备 ($actualAddr) 与待发目标 ($expectedTarget) 不一致，清空旧待发任务防止误发")
+            cancelQueuedSend()
+            return
+        }
         cancelQueuedSend()
         val byteLen = pending.toByteArray(Charsets.UTF_8).size
         log("[串行投送] 通道已就绪，自动补发暂存剪贴板 ($byteLen B)...")
@@ -1124,6 +1905,15 @@ class BleClientManager(
         queuedSendTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         queuedSendTimeoutRunnable = null
         queuedSendText = null
+        queuedSendTargetAddress = null
+    }
+
+    private fun cancelQueuedSendIfTargetMismatch(newTargetAddress: String) {
+        val expected = queuedSendTargetAddress ?: return
+        if (!expected.equals(newTargetAddress, ignoreCase = true)) {
+            log("[串行投送] 切换目标设备 ($expected -> $newTargetAddress)，清空旧待发剪贴板任务")
+            cancelQueuedSend()
+        }
     }
 
     private fun cancelQueuedSendAndNotify(status: Int) {
@@ -1153,27 +1943,46 @@ class BleClientManager(
             status == STATUS_ERROR_BLUETOOTH_NOT_ENABLED
     }
 
-    private fun matchesTrackedDevice(device: BluetoothDevice): Boolean {
-        val target = pendingBondDevice ?: currentDevice
-        if (target != null) {
-            val addrMatch = device.address.equals(target.address, ignoreCase = true)
-            val nameMatch = !device.name.isNullOrEmpty() && !target.name.isNullOrEmpty() && device.name == target.name
-            return addrMatch || nameMatch
+    private fun matchesPendingPairingDevice(device: BluetoothDevice): Boolean {
+        val p = pendingPairing ?: return false
+        val addrMatch = device.address.equals(p.address, ignoreCase = true)
+        val nameMatch = !device.name.isNullOrEmpty() && p.name.isNotEmpty() && device.name == p.name
+        return addrMatch || nameMatch
+    }
+
+    private fun matchesSavedOrActiveDevice(device: BluetoothDevice): Boolean {
+        val target = currentDevice
+        if (target != null && device.address.equals(target.address, ignoreCase = true)) {
+            return true
         }
         val lastAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
-        val lastName = prefs.getString(BleConstants.KEY_LAST_NAME, null)
-        val addrMatch = lastAddr != null && device.address.equals(lastAddr, ignoreCase = true)
-        val nameMatch = lastName != null && !device.name.isNullOrEmpty() && device.name == lastName
-        return addrMatch || nameMatch
+        if (lastAddr != null && device.address.equals(lastAddr, ignoreCase = true)) return true
+        return SavedDeviceStore.loadAll(prefs).any { saved ->
+            device.address.equals(saved.address, ignoreCase = true)
+        }
+    }
+
+    private fun findBondedDeviceByAddress(btAdapter: BluetoothAdapter, address: String): BluetoothDevice? {
+        val bonded = btAdapter.bondedDevices?.toList().orEmpty()
+        return bonded.firstOrNull {
+            it.address.equals(address, ignoreCase = true) && it.bondState == BluetoothDevice.BOND_BONDED
+        }
     }
 
     private fun findLastBondedDevice(btAdapter: BluetoothAdapter): BluetoothDevice? {
         val lastAddr = prefs.getString(BleConstants.KEY_LAST_ADDRESS, null)
         val lastName = prefs.getString(BleConstants.KEY_LAST_NAME, null)
         val bonded = btAdapter.bondedDevices?.toList().orEmpty()
-        return bonded.firstOrNull { lastAddr != null && it.address.equals(lastAddr, ignoreCase = true) }
+        val byActive = bonded.firstOrNull { lastAddr != null && it.address.equals(lastAddr, ignoreCase = true) }
             ?: bonded.firstOrNull { lastName != null && it.name == lastName }
-            ?: currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+        if (byActive != null) return byActive
+
+        for (saved in getSavedDevices()) {
+            val hit = bonded.firstOrNull { it.address.equals(saved.address, ignoreCase = true) }
+                ?: bonded.firstOrNull { it.name == saved.name }
+            if (hit != null) return hit
+        }
+        return currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
     }
 
     private fun handleIncomingBytes(bytes: ByteArray) {
@@ -1229,18 +2038,12 @@ class BleClientManager(
 
     private fun saveLastBonded(device: BluetoothDevice) {
         if (device.bondState == BluetoothDevice.BOND_BONDED) {
-            prefs.edit()
-                .putString(BleConstants.KEY_LAST_ADDRESS, device.address)
-                .putString(BleConstants.KEY_LAST_NAME, device.name)
-                .apply()
+            SavedDeviceStore.upsert(prefs, device.address, device.name, makeActive = true)
         }
     }
 
-    private fun clearLastBonded() {
-        prefs.edit()
-            .remove(BleConstants.KEY_LAST_ADDRESS)
-            .remove(BleConstants.KEY_LAST_NAME)
-            .apply()
+    private fun removeSavedBondedRecord(address: String) {
+        SavedDeviceStore.remove(prefs, address)
     }
 
     private fun updateDeviceBondInList(address: String, newBondState: Int) {
@@ -1285,6 +2088,8 @@ class BleClientManager(
         private const val SERVICE_DISCOVER_TIMEOUT_MS = 3000L
         private const val INIT_RETRY_DELAY_MS = 300L
         private const val BT_ON_RECONNECT_DELAY_MS = 500L
+        private const val SCAN_STALE_TIMEOUT_MS = 2000L
+        private const val SCAN_PRUNE_CHECK_MS = 500L
         private const val MAX_INIT_RETRIES = 2
 
         private val AUTH_DESYNC_STATUS_CODES = setOf(5, 15, 137)

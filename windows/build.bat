@@ -24,6 +24,11 @@ if errorlevel 1 (
 set "COMMON_FLAGS=/nologo /std:c++20 /EHsc /utf-8 /W4 /O2 /DNDEBUG /DUNICODE /D_UNICODE"
 
 echo [1/3] Compiling SeamlessWindows.exe ...
+rc /nologo /fo "%OBJ_DIR%\app_icon.res" "%SCRIPT_DIR%src\app_icon.rc"
+if errorlevel 1 (
+    echo [ERROR] Resource compilation failed
+    exit /b 1
+)
 cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\utf8_util.cpp" ^
     "%SCRIPT_DIR%src\config_store.cpp" ^
@@ -35,6 +40,7 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\ble_gatt_server.cpp" ^
     "%SCRIPT_DIR%src\tray_app.cpp" ^
     "%SCRIPT_DIR%src\main.cpp" ^
+    "%OBJ_DIR%\app_icon.res" ^
     /Fe:"%BUILD_DIR%\SeamlessWindows.exe" ^
     /link /SUBSYSTEM:WINDOWS WindowsApp.lib User32.lib Shell32.lib Gdi32.lib Advapi32.lib Ole32.lib
 

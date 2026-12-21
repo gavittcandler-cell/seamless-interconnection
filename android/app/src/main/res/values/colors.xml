@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 纯白通栏表面层级与深钴蓝沉浸顶栏 -->
+    <color name="surface_canvas">#FFFFFF</color>
+    <color name="ic_launcher_background">#FAFBFD</color>
+    <color name="surface_card">#FFFFFF</color>
+    <color name="surface_subtle">#F3F5F8</color>
+    <color name="surface_card_stroke">#E5EAF2</color>
+    <color name="surface_divider">#F1F5F9</color>
+    <color name="top_bar_bg">#175CD3</color>
+    <color name="top_bar_on_bg">#FFFFFF</color>
+
+    <!-- 品牌主色：沉稳钴蓝（比默认高亮蓝更耐看） -->
+    <color name="brand_primary">#175CD3</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_container">#E6F0FF</color>
+    <color name="brand_on_container">#103B8C</color>
+    <color name="brand_ripple">#22175CD3</color>
+
+    <!-- 保活提醒卡：Material 3 secondaryContainer 雾蓝调柔和卡 -->
+    <color name="banner_bg">#E4EEFF</color>
+    <color name="banner_icon_bg">#CFE1FF</color>
+    <color name="banner_title">#102A56</color>
+    <color name="banner_body">#3B537B</color>
+    <color name="banner_dismiss_text">#3B537B</color>
+
+    <!-- 文字层级 -->
+    <color name="text_primary">#111827</color>
+    <color name="text_secondary">#526071</color>
+    <color name="text_tertiary">#8492A6</color>
+    <color name="icon_muted">#526071</color>
+
+    <!-- 克制低饱和语义状态色 -->
+    <color name="status_ready_bg">#E6F6EE</color>
+    <color name="status_ready_text">#0F764A</color>
+    <color name="status_ready_dot">#12B76A</color>
+
+    <color name="status_busy_bg">#E8F0FE</color>
+    <color name="status_busy_text">#175CD3</color>
+    <color name="status_busy_dot">#2E7CF6</color>
+
+    <color name="status_warn_bg">#FCECEB</color>
+    <color name="status_warn_text">#B42318</color>
+    <color name="status_warn_dot">#F04438</color>
+
+    <color name="status_idle_bg">#ECEFF5</color>
+    <color name="status_idle_text">#526071</color>
+    <color name="status_idle_dot">#94A3B8</color>
+
+    <!-- 危险操作按钮（断开连接） -->
+    <color name="danger_text">#C4281C</color>
+    <color name="danger_stroke">#F5C2BE</color>
+    <color name="danger_ripple">#1FD92D20</color>
+
+    <!-- 抽屉手柄与日志终端 -->
+    <color name="drag_handle">#CBD5E1</color>
+    <color name="log_terminal_bg">#0F172A</color>
+    <color name="log_terminal_text">#CBD5E1</color>
+    <color name="snackbar_bg">#1E293B</color>
+    <color name="snackbar_text">#F8FAFC</color>
+</resources>

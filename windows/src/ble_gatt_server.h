@@ -69,6 +69,7 @@ private:
         AdvertisementStarted,
         EnsureAdvertising,
         ResolveConnectedClient,
+        LinkStateChanged,
         DeviceChanged,
         Shutdown,
     };
@@ -78,6 +79,7 @@ private:
         std::string reason;
         std::wstring deviceId;
         uint16_t maxPduSize = 23;
+        bool linkConnected = false;
     };
 
     void EnqueueCommand(Command cmd);

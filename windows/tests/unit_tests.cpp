@@ -1,6 +1,7 @@
 #include "../src/autostart_manager.h"
 #include "../src/clipboard_writer.h"
 #include "../src/config_store.h"
+#include "../src/pairing_notify_checker.h"
 #include "../src/recovery_guard.h"
 #include "../src/rolling_logger.h"
 #include "../src/single_instance.h"
@@ -291,6 +292,52 @@ void TestRecoveryGuardDebounceAndReentrancy() {
     EXPECT_FALSE(guard.FinishRebuild());
 }
 
+// 8. Windows 蓝牙配对通知注册表开关检测测试（使用独立临时子键）
+void TestPairingNotificationCheckerRegistry() {
+    const std::wstring testKey =
+        L"Software\\SeamlessInterconnection_PairingCheck_UnitTest_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring valueName = L"AcceptIncomingRequests";
+    RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
+
+    // 键不存在时视为正常开启
+    EXPECT_TRUE(seamless::IsBluetoothPairingNotificationEnabled(testKey, valueName));
+
+    HKEY key = nullptr;
+    DWORD disp = 0;
+    EXPECT_EQ(
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            testKey.c_str(),
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &key,
+            &disp),
+        ERROR_SUCCESS);
+
+    // 键存在但值不存在时视为正常开启
+    EXPECT_TRUE(seamless::IsBluetoothPairingNotificationEnabled(testKey, valueName));
+
+    // 值为 0 时判定为已关闭
+    DWORD val = 0;
+    EXPECT_EQ(
+        RegSetValueExW(key, valueName.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val)),
+        ERROR_SUCCESS);
+    EXPECT_FALSE(seamless::IsBluetoothPairingNotificationEnabled(testKey, valueName));
+
+    // 值为 1 时判定为正常开启
+    val = 1;
+    EXPECT_EQ(
+        RegSetValueExW(key, valueName.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val)),
+        ERROR_SUCCESS);
+    EXPECT_TRUE(seamless::IsBluetoothPairingNotificationEnabled(testKey, valueName));
+
+    RegCloseKey(key);
+    RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -301,6 +348,7 @@ int main() {
     RunTest("TestAutostartManagerRegistry", TestAutostartManagerRegistry);
     RunTest("TestRollingLoggerRotation", TestRollingLoggerRotation);
     RunTest("TestRecoveryGuardDebounceAndReentrancy", TestRecoveryGuardDebounceAndReentrancy);
+    RunTest("TestPairingNotificationCheckerRegistry", TestPairingNotificationCheckerRegistry);
 
     std::cout << "\nUnit tests finished: " << gPassed << " passed, " << gFailed << " failed.\n";
     return gFailed == 0 ? 0 : 1;
