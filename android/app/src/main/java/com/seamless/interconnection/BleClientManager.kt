@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
+import kotlin.random.Random
 
 data class DiscoveredDevice(
     val device: BluetoothDevice,
@@ -86,6 +87,13 @@ class BleClientManager(
     private var pendingWriteTotalBytes: Int = 0
     private val writeQueue = ArrayDeque<ByteArray>()
     private var queuedNextWriteText: String? = null
+    private var nextMsgId: Int = Random.nextInt(1, 0x10000)
+
+    private fun allocateMsgId(): Int {
+        val id = nextMsgId and 0xFFFF
+        nextMsgId = (id + 1) and 0xFFFF
+        return id
+    }
 
     private var currentMtu: Int = 23
     private var isChannelReady = false
@@ -102,6 +110,8 @@ class BleClientManager(
     private var mtuTimeoutRunnable: Runnable? = null
     private var serviceDiscoverTimeoutRunnable: Runnable? = null
     private var initRetryRunnable: Runnable? = null
+    private var isHighPriorityActive = false
+    private var priorityFallbackRunnable: Runnable? = null
     private var btOnReconnectRunnable: Runnable? = null
 
     private var queuedSendText: String? = null
@@ -552,6 +562,7 @@ class BleClientManager(
                     writeQueue.clear()
                     listener.onMessageSent(failedText, totalLen, false, status)
                     flushQueuedNextWriteIfAny()
+                    schedulePriorityFallbackIfNeeded(g)
                     return@post
                 }
 
@@ -571,6 +582,7 @@ class BleClientManager(
                             resetBrokenGattAndFallback(g)
                         } else {
                             flushQueuedNextWriteIfAny()
+                            schedulePriorityFallbackIfNeeded(g)
                         }
                     }
                     return@post
@@ -582,6 +594,7 @@ class BleClientManager(
                 pendingWriteTotalBytes = 0
                 listener.onMessageSent(sent, totalLen, true, status)
                 flushQueuedNextWriteIfAny()
+                schedulePriorityFallbackIfNeeded(g)
             }
         }
     }
@@ -918,6 +931,20 @@ class BleClientManager(
         connectTimeoutMs: Long = 5000L,
         targetAddress: String? = null,
     ): Boolean {
+        val rawPayload = text.toByteArray(Charsets.UTF_8)
+        if (rawPayload.isEmpty()) {
+            log("[发送拒绝] 剪贴板文本为空")
+            mainHandler.post { listener.onMessageSent(text, 0, false, STATUS_PAYLOAD_EMPTY) }
+            return true
+        }
+        if (rawPayload.size > FrameCodec.MAX_MESSAGE_BYTES) {
+            log("[发送拒绝] 文本长度 ${rawPayload.size} B 超过 16 KB (${FrameCodec.MAX_MESSAGE_BYTES} B) 上限")
+            mainHandler.post {
+                listener.onMessageSent(text, rawPayload.size, false, STATUS_PAYLOAD_TOO_LARGE)
+            }
+            return true
+        }
+
         val currentReadyMatch = isChannelReady && gatt != null && textCharacteristic != null &&
             (targetAddress == null || gatt?.device?.address.equals(targetAddress, ignoreCase = true))
         if (currentReadyMatch) {
@@ -1198,6 +1225,14 @@ class BleClientManager(
         }
 
         val payload = text.toByteArray(Charsets.UTF_8)
+        if (payload.isEmpty()) {
+            log("[发送拒绝] 剪贴板文本为空")
+            return STATUS_PAYLOAD_EMPTY
+        }
+        if (payload.size > FrameCodec.MAX_MESSAGE_BYTES) {
+            log("[发送拒绝] 文本长度 ${payload.size} B 超过 16 KB (${FrameCodec.MAX_MESSAGE_BYTES} B) 上限")
+            return STATUS_PAYLOAD_TOO_LARGE
+        }
 
         // #10 多片并发写保护：当前有分片在途时绝不清空队列，暂存待当前消息发完后自动续发
         if (isWriteInFlight()) {
@@ -1206,25 +1241,24 @@ class BleClientManager(
             return STATUS_SUCCESS
         }
 
-        // Android 13+ BluetoothGatt.writeCharacteristic 硬性限制单次写入 <= 512 B
-        val maxChunk = minOf(currentMtu - 3, 512).coerceAtLeast(20)
+        val maxFrameBytes = FrameCodec.resolveMaxFrameBytes(currentMtu)
+        val msgId = allocateMsgId()
+        val encodedFrames = FrameCodec.encodeMessage(payload, msgId, maxFrameBytes)
+        if (encodedFrames.isEmpty()) {
+            log("[发送拒绝] 分片编码失败 (payload=${payload.size} B, maxFrame=$maxFrameBytes B)")
+            return STATUS_PAYLOAD_TOO_LARGE
+        }
         writeQueue.clear()
-        if (payload.isEmpty()) {
-            writeQueue.addLast(ByteArray(0))
-        } else {
-            var offset = 0
-            while (offset < payload.size) {
-                val end = minOf(offset + maxChunk, payload.size)
-                writeQueue.addLast(payload.copyOfRange(offset, end))
-                offset = end
-            }
+        for (frame in encodedFrames) {
+            writeQueue.addLast(frame)
         }
         val chunkCount = writeQueue.size
         if (chunkCount > 1) {
-            log("文本共 ${payload.size} B，超过单包上限 ($maxChunk B)，自动分 $chunkCount 片连续发送...")
+            log("文本共 ${payload.size} B，按单帧上限 $maxFrameBytes B 封装为 $chunkCount 帧 (msgId=$msgId) 串行发送...")
         }
         pendingWriteText = text
         pendingWriteTotalBytes = payload.size
+        boostConnectionPriorityIfNeeded(g, chunkCount)
         val firstChunk = writeQueue.removeFirst()
         val writeStatus = writeCharacteristicCompat(g, ch, firstChunk)
         if (writeStatus != STATUS_SUCCESS) {
@@ -1236,6 +1270,8 @@ class BleClientManager(
             if (isBrokenLinkWriteStatus(writeStatus)) {
                 log("[假就绪拦截] 写入同步返回断链错误 (status=$writeStatus)，立即清理脏 GATT")
                 closeGattSafely()
+            } else {
+                schedulePriorityFallbackIfNeeded(g)
             }
         }
         return writeStatus
@@ -1744,6 +1780,8 @@ class BleClientManager(
         cancelPendingReconnect()
         cancelPendingConnectOrPair()
         cancelL4Timers()
+        cancelPriorityFallback()
+        isHighPriorityActive = false
         isChannelReady = false
         isInitializing = false
         hasStartedServiceDiscovery = false
@@ -1836,6 +1874,54 @@ class BleClientManager(
     private fun cancelInitRetry() {
         initRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         initRetryRunnable = null
+    }
+
+    private fun boostConnectionPriorityIfNeeded(g: BluetoothGatt, chunkCount: Int) {
+        if (isHighPriorityActive) {
+            cancelPriorityFallback()
+            return
+        }
+        if (chunkCount < HIGH_PRIORITY_MIN_CHUNKS) return
+        cancelPriorityFallback()
+        val ok = try {
+            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        } catch (e: RuntimeException) {
+            log("[速率提速] 请求高优先级异常(${e.javaClass.simpleName}): ${e.message}")
+            false
+        }
+        if (ok) {
+            isHighPriorityActive = true
+            log("[速率提速] 长文本共 $chunkCount 帧 (>= $HIGH_PRIORITY_MIN_CHUNKS)，已请求高优先级连接间隔 (HIGH)")
+        } else {
+            log("[速率提速] 请求高优先级返回 false，维持默认连接间隔")
+        }
+    }
+
+    private fun schedulePriorityFallbackIfNeeded(g: BluetoothGatt) {
+        if (!isHighPriorityActive || g !== gatt || isWriteInFlight() || queuedNextWriteText != null) {
+            return
+        }
+        cancelPriorityFallback()
+        val task = Runnable {
+            priorityFallbackRunnable = null
+            if (!isHighPriorityActive || g !== gatt || isWriteInFlight() || queuedNextWriteText != null) {
+                return@Runnable
+            }
+            isHighPriorityActive = false
+            try {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+                log("[速率提速] 5 秒内无新投送，已回退均衡连接间隔 (BALANCED)")
+            } catch (e: RuntimeException) {
+                log("[速率提速] 回退均衡连接间隔异常(${e.javaClass.simpleName}): ${e.message}")
+            }
+        }
+        priorityFallbackRunnable = task
+        mainHandler.postDelayed(task, HIGH_PRIORITY_FALLBACK_DELAY_MS)
+    }
+
+    private fun cancelPriorityFallback() {
+        priorityFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        priorityFallbackRunnable = null
     }
 
     private fun cancelPendingReconnect() {
@@ -2073,6 +2159,8 @@ class BleClientManager(
         const val STATUS_BLUETOOTH_OFF = -101
         const val STATUS_DEAD_OBJECT = -102
         private const val STATUS_UNBONDED = -103
+        const val STATUS_PAYLOAD_TOO_LARGE = -104
+        const val STATUS_PAYLOAD_EMPTY = -105
         private const val STATUS_NOT_READY = -2
         private const val STATUS_LEGACY_WRITE_FAILED = -1
 
@@ -2091,6 +2179,8 @@ class BleClientManager(
         private const val SCAN_STALE_TIMEOUT_MS = 2000L
         private const val SCAN_PRUNE_CHECK_MS = 500L
         private const val MAX_INIT_RETRIES = 2
+        private const val HIGH_PRIORITY_MIN_CHUNKS = 10
+        private const val HIGH_PRIORITY_FALLBACK_DELAY_MS = 5000L
 
         private val AUTH_DESYNC_STATUS_CODES = setOf(5, 15, 137)
 
@@ -2102,6 +2192,8 @@ class BleClientManager(
             STATUS_ERROR_GATT_WRITE_NOT_ALLOWED -> "ERROR_GATT_WRITE_NOT_ALLOWED"
             STATUS_ERROR_GATT_WRITE_REQUEST_BUSY -> "ERROR_GATT_WRITE_REQUEST_BUSY"
             STATUS_DEAD_OBJECT -> "DEAD_OBJECT"
+            STATUS_PAYLOAD_TOO_LARGE -> "PAYLOAD_TOO_LARGE"
+            STATUS_PAYLOAD_EMPTY -> "PAYLOAD_EMPTY"
             STATUS_NOT_READY -> "NOT_READY"
             STATUS_LEGACY_WRITE_FAILED -> "LEGACY_WRITE_FAILED"
             else -> "CODE_$status"

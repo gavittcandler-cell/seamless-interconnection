@@ -1,6 +1,7 @@
 #include "../src/autostart_manager.h"
 #include "../src/clipboard_writer.h"
 #include "../src/config_store.h"
+#include "../src/frame_reassembler.h"
 #include "../src/pairing_notify_checker.h"
 #include "../src/recovery_guard.h"
 #include "../src/rolling_logger.h"
@@ -338,6 +339,129 @@ void TestPairingNotificationCheckerRegistry() {
     RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
 }
 
+// 9. 分片协议编码、单帧/多帧含中文跨包重组与 16 KB 边界测试
+void TestFrameReassemblerValidAndUtf8Boundary() {
+    seamless::FrameReassembler reassembler(5000);
+
+    // 9.1 单帧短文本（含中文与 Emoji）
+    const std::string shortUtf8 = "Hello 无感互联 🚀";
+    const std::vector<uint8_t> shortBytes(shortUtf8.begin(), shortUtf8.end());
+    const auto shortFrames = seamless::EncodeMessageFrames(shortBytes, 42, 512);
+    EXPECT_EQ(shortFrames.size(), static_cast<size_t>(1));
+    const auto rShort = reassembler.FeedFrame(shortFrames[0], 1000);
+    EXPECT_TRUE(rShort.status == seamless::FeedStatus::Completed);
+    EXPECT_EQ(rShort.msgId, static_cast<uint16_t>(42));
+    EXPECT_EQ(rShort.msgType, seamless::kMsgTypeClipboardText);
+    EXPECT_EQ(std::string(rShort.payload.begin(), rShort.payload.end()), shortUtf8);
+    EXPECT_FALSE(reassembler.HasActiveBuffer());
+
+    // 9.2 强制在默认 MTU=23（单帧 20 B，数据区 12 B）下切分多字节中文，验证跨包 UTF-8 零乱码
+    std::string longCn;
+    for (int i = 0; i < 60; ++i) {
+        longCn += "无感互联跨包中文测试😀";
+    }
+    const std::vector<uint8_t> longCnBytes(longCn.begin(), longCn.end());
+    const auto tinyFrames = seamless::EncodeMessageFrames(longCnBytes, 100, 20);
+    EXPECT_TRUE(tinyFrames.size() > 100);
+    seamless::FeedResult lastRes;
+    for (size_t i = 0; i < tinyFrames.size(); ++i) {
+        lastRes = reassembler.FeedFrame(tinyFrames[i], 2000 + static_cast<uint64_t>(i * 10));
+        if (i + 1 < tinyFrames.size()) {
+            EXPECT_TRUE(lastRes.status == seamless::FeedStatus::InProgress);
+        }
+    }
+    EXPECT_TRUE(lastRes.status == seamless::FeedStatus::Completed);
+    EXPECT_EQ(std::string(lastRes.payload.begin(), lastRes.payload.end()), longCn);
+
+    // 9.3 恰好 16 KB (16,384 B) 正常通过；16,385 B 编码拒绝 & 重组溢出拒绝
+    std::vector<uint8_t> exact16k(seamless::kMaxMessageBytes, static_cast<uint8_t>('A'));
+    const auto frames16k = seamless::EncodeMessageFrames(exact16k, 200, 512);
+    EXPECT_EQ(frames16k.size(), static_cast<size_t>(33));  // ceil(16384 / 504) = 33
+    for (size_t i = 0; i < frames16k.size(); ++i) {
+        lastRes = reassembler.FeedFrame(frames16k[i], 5000 + static_cast<uint64_t>(i));
+    }
+    EXPECT_TRUE(lastRes.status == seamless::FeedStatus::Completed);
+    EXPECT_EQ(lastRes.payload.size(), seamless::kMaxMessageBytes);
+
+    std::vector<uint8_t> over16k(seamless::kMaxMessageBytes + 1, static_cast<uint8_t>('B'));
+    EXPECT_TRUE(seamless::EncodeMessageFrames(over16k, 201, 512).empty());
+
+    // 构造伪造的 2 帧总和超过 16 KB 的溢出输入
+    std::vector<uint8_t> bigFrame0(seamless::kFrameHeaderSize + 10000, static_cast<uint8_t>('X'));
+    bigFrame0[0] = seamless::kProtocolVersion;
+    bigFrame0[1] = seamless::kMsgTypeClipboardText;
+    bigFrame0[2] = 0x00; bigFrame0[3] = 0x09;  // msgId=9
+    bigFrame0[4] = 0x00; bigFrame0[5] = 0x00;  // chunkIndex=0
+    bigFrame0[6] = 0x00; bigFrame0[7] = 0x02;  // totalChunks=2
+    std::vector<uint8_t> bigFrame1(seamless::kFrameHeaderSize + 7000, static_cast<uint8_t>('Y'));
+    bigFrame1[0] = seamless::kProtocolVersion;
+    bigFrame1[1] = seamless::kMsgTypeClipboardText;
+    bigFrame1[2] = 0x00; bigFrame1[3] = 0x09;
+    bigFrame1[4] = 0x00; bigFrame1[5] = 0x01;
+    bigFrame1[6] = 0x00; bigFrame1[7] = 0x02;
+    EXPECT_TRUE(reassembler.FeedFrame(bigFrame0, 6000).status == seamless::FeedStatus::InProgress);
+    EXPECT_TRUE(reassembler.FeedFrame(bigFrame1, 6010).status == seamless::FeedStatus::DroppedOverflow);
+    EXPECT_FALSE(reassembler.HasActiveBuffer());
+}
+
+// 10. 异常帧丢弃、乱序/错 msgId 隔离、0 帧重置与 5 秒半包超时清理测试
+void TestFrameReassemblerErrorAndTimeoutRecovery() {
+    seamless::FrameReassembler reassembler(5000);
+
+    // 10.1 非法帧头（短于 8 B、错误版本、totalChunks=0、chunkIndex>=totalChunks、空载荷）
+    EXPECT_TRUE(reassembler.FeedFrame({0x01, 0x01, 0x00}, 100).status == seamless::FeedStatus::DroppedInvalid);
+    EXPECT_TRUE(reassembler.FeedFrame({0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 'a'}, 100).status ==
+                seamless::FeedStatus::DroppedInvalid);
+    EXPECT_TRUE(reassembler.FeedFrame({0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 'a'}, 100).status ==
+                seamless::FeedStatus::DroppedInvalid);
+    EXPECT_TRUE(reassembler.FeedFrame({0x01, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 'a'}, 100).status ==
+                seamless::FeedStatus::DroppedInvalid);
+    EXPECT_TRUE(reassembler.FeedFrame({0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01}, 100).status ==
+                seamless::FeedStatus::DroppedInvalid);
+
+    // 10.2 乱序帧与不同 msgId 干扰帧不影响当前活跃重组
+    const std::string msgA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";  // 36 B -> 3 frames at 20 B
+    const auto framesA = seamless::EncodeMessageFrames(
+        std::vector<uint8_t>(msgA.begin(), msgA.end()), 10, 20);
+    EXPECT_EQ(framesA.size(), static_cast<size_t>(3));
+
+    const std::string msgB = "NEW_MESSAGE_AFTER_ABORT!";
+    const auto framesB = seamless::EncodeMessageFrames(
+        std::vector<uint8_t>(msgB.begin(), msgB.end()), 11, 20);
+    EXPECT_EQ(framesB.size(), static_cast<size_t>(2));
+
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[0], 1000).status == seamless::FeedStatus::InProgress);
+    // 跳过第 1 帧直接来第 2 帧 -> 丢弃且保留缓冲区
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[2], 1010).status == seamless::FeedStatus::DroppedMismatch);
+    // 不同 msgId 的非首帧 -> 丢弃且保留缓冲区
+    EXPECT_TRUE(reassembler.FeedFrame(framesB[1], 1020).status == seamless::FeedStatus::DroppedMismatch);
+    // 正确续片仍可正常收齐
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[1], 1030).status == seamless::FeedStatus::InProgress);
+    const auto doneA = reassembler.FeedFrame(framesA[2], 1040);
+    EXPECT_TRUE(doneA.status == seamless::FeedStatus::Completed);
+    EXPECT_EQ(std::string(doneA.payload.begin(), doneA.payload.end()), msgA);
+
+    // 10.3 中途收到新消息的 chunkIndex==0 立即重置旧半包并正常收齐新消息
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[0], 2000).status == seamless::FeedStatus::InProgress);
+    EXPECT_TRUE(reassembler.FeedFrame(framesB[0], 2500).status == seamless::FeedStatus::InProgress);
+    // 旧消息 A 的延迟第 1 帧被丢弃
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[1], 2510).status == seamless::FeedStatus::DroppedMismatch);
+    const auto doneB = reassembler.FeedFrame(framesB[1], 2520);
+    EXPECT_TRUE(doneB.status == seamless::FeedStatus::Completed);
+    EXPECT_EQ(std::string(doneB.payload.begin(), doneB.payload.end()), msgB);
+
+    // 10.4 超过 5 秒半包超时自动清理
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[0], 10000).status == seamless::FeedStatus::InProgress);
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[1], 15001).status == seamless::FeedStatus::DroppedMismatch);
+    EXPECT_FALSE(reassembler.HasActiveBuffer());
+
+    // 10.5 断线显式 Reset 清空半包
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[0], 20000).status == seamless::FeedStatus::InProgress);
+    reassembler.Reset();
+    EXPECT_FALSE(reassembler.HasActiveBuffer());
+    EXPECT_TRUE(reassembler.FeedFrame(framesA[1], 20050).status == seamless::FeedStatus::DroppedMismatch);
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +473,8 @@ int main() {
     RunTest("TestRollingLoggerRotation", TestRollingLoggerRotation);
     RunTest("TestRecoveryGuardDebounceAndReentrancy", TestRecoveryGuardDebounceAndReentrancy);
     RunTest("TestPairingNotificationCheckerRegistry", TestPairingNotificationCheckerRegistry);
+    RunTest("TestFrameReassemblerValidAndUtf8Boundary", TestFrameReassemblerValidAndUtf8Boundary);
+    RunTest("TestFrameReassemblerErrorAndTimeoutRecovery", TestFrameReassemblerErrorAndTimeoutRecovery);
 
     std::cout << "\nUnit tests finished: " << gPassed << " passed, " << gFailed << " failed.\n";
     return gFailed == 0 ? 0 : 1;

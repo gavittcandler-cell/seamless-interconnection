@@ -149,6 +149,9 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private var currentPendingPairing: PendingPairingState? = null
     private var isScanningUi: Boolean = false
     private var fgsStartingGrace: Boolean = false
+    private var awaitingBatterySettingsReturn: Boolean = false
+    private var batteryBeforeSettingsJump: Boolean? = null
+    private var batteryRecheckRemaining: Int = 0
     private var pendingAction: (() -> Unit)? = null
 
     private var pairedDevicesList: List<PairedDeviceUi> = emptyList()
@@ -170,6 +173,21 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         fgsStartingGrace = false
         if (!isFinishing && !isDestroyed) {
             refreshKeepAliveUi(animated = true)
+        }
+    }
+    private val batteryRecheckRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            val currentBatteryOk = BleKeepAliveService.isIgnoringBatteryOptimizations(this@MainActivity)
+            refreshKeepAliveUi(animated = true)
+            batteryRecheckRemaining--
+            val changed = batteryBeforeSettingsJump != null && currentBatteryOk != batteryBeforeSettingsJump
+            if (!changed && batteryRecheckRemaining > 0) {
+                bgFinishHandler.postDelayed(this, BATTERY_RECHECK_INTERVAL_MS)
+            } else {
+                batteryRecheckRemaining = 0
+                batteryBeforeSettingsJump = null
+            }
         }
     }
     private val bgFinishRunnable = Runnable {
@@ -909,11 +927,24 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             }
         }
         refreshKeepAliveUi(animated = true)
+        if (awaitingBatterySettingsReturn) {
+            awaitingBatterySettingsReturn = false
+            val currentBatteryOk = BleKeepAliveService.isIgnoringBatteryOptimizations(this)
+            if (batteryBeforeSettingsJump == null || currentBatteryOk == batteryBeforeSettingsJump) {
+                batteryRecheckRemaining = BATTERY_RECHECK_MAX_COUNT
+                bgFinishHandler.removeCallbacks(batteryRecheckRunnable)
+                bgFinishHandler.postDelayed(batteryRecheckRunnable, BATTERY_RECHECK_INTERVAL_MS)
+            } else {
+                batteryBeforeSettingsJump = null
+            }
+        }
         renderPairedList(animated = false)
     }
 
     override fun onStop() {
         bgFinishHandler.removeCallbacks(fgsGraceRunnable)
+        bgFinishHandler.removeCallbacks(batteryRecheckRunnable)
+        batteryRecheckRemaining = 0
         fgsStartingGrace = false
         app.attachUiListener(null)
         if (!isFinishing && !isChangingConfigurations) {
@@ -925,6 +956,7 @@ class MainActivity : AppCompatActivity(), BleClientListener {
 
     override fun onDestroy() {
         bgFinishHandler.removeCallbacks(fgsGraceRunnable)
+        bgFinishHandler.removeCallbacks(batteryRecheckRunnable)
         bgFinishHandler.removeCallbacks(bgFinishRunnable)
         detailDialog?.dismiss()
         pendingDialog?.dismiss()
@@ -953,6 +985,8 @@ class MainActivity : AppCompatActivity(), BleClientListener {
 
     @SuppressLint("BatteryLife")
     private fun openPowerSaverOrBatteryWhitelist() {
+        awaitingBatterySettingsReturn = true
+        batteryBeforeSettingsJump = BleKeepAliveService.isIgnoringBatteryOptimizations(this)
         val hyperOsPowerIntent = Intent().apply {
             component = ComponentName(
                 "com.miui.powerkeeper",
@@ -1579,6 +1613,8 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         private const val TAG = "MainActivity"
         private const val AUTO_FINISH_BG_DELAY_MS = 30_000L
         private const val SCAN_NO_NEW_DEVICE_HINT_DELAY_MS = 5_000L
+        private const val BATTERY_RECHECK_INTERVAL_MS = 300L
+        private const val BATTERY_RECHECK_MAX_COUNT = 10
         const val EXTRA_REQUEST_BLE_PERMISSION = "extra_request_ble_permission"
         private const val KEY_ASKED_NOTIFICATION = "asked_notification_permission"
     }

@@ -1,4 +1,5 @@
 #include "ble_gatt_server.h"
+#include "frame_reassembler.h"
 #include "utf8_util.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -148,7 +149,16 @@ struct BleGattServer::Impl {
         trackedDeviceId.clear();
         connectedDeviceName.clear();
         isClientConnected = false;
+        ResetReassembler();
     }
+
+    void ResetReassembler() {
+        std::lock_guard<std::mutex> lock(reassemblerMutex);
+        reassembler.Reset();
+    }
+
+    std::mutex reassemblerMutex;
+    FrameReassembler reassembler;
 
     bool InterruptibleSleep(BleGattServer& owner, int totalMs, bool wakeOnAnyCommand = false) {
         std::unique_lock<std::mutex> lock(owner.queueMutex_);
@@ -347,7 +357,7 @@ struct BleGattServer::Impl {
             });
 
             // 写请求回调（手机 -> 电脑 剪贴板文本）
-            writeToken = textChar.WriteRequested([&owner](GattLocalCharacteristic const&, GattWriteRequestedEventArgs const& args) {
+            writeToken = textChar.WriteRequested([this, &owner](GattLocalCharacteristic const&, GattWriteRequestedEventArgs const& args) {
                 auto deferral = args.GetDeferral();
                 try {
                     auto session = args.Session();
@@ -361,9 +371,56 @@ struct BleGattServer::Impl {
                     }
                     auto req = args.GetRequestAsync().get();
                     const auto raw = BufferToBytes(req.Value());
+                    FeedResult feedRes;
+                    {
+                        std::lock_guard<std::mutex> lock(reassemblerMutex);
+                        feedRes = reassembler.FeedFrame(raw, GetTickCount64());
+                    }
+
                     bool writeOk = false;
-                    if (owner.callbacks_.onTextWritten) {
-                        writeOk = owner.callbacks_.onTextWritten(raw);
+                    switch (feedRes.status) {
+                        case FeedStatus::Completed:
+                            if (feedRes.totalChunks > 1) {
+                                owner.logger_.Info(
+                                    "[分片重组] 收齐完整消息 msgId=" + std::to_string(feedRes.msgId) +
+                                    " (" + std::to_string(feedRes.totalChunks) + " 帧, " +
+                                    std::to_string(feedRes.payload.size()) + " B)");
+                            }
+                            if (feedRes.msgType == kMsgTypeClipboardText) {
+                                if (owner.callbacks_.onTextWritten) {
+                                    writeOk = owner.callbacks_.onTextWritten(feedRes.payload);
+                                }
+                            } else {
+                                owner.logger_.Warn(
+                                    "[分片重组] 忽略未知消息类型 msgType=" + std::to_string(feedRes.msgType));
+                                writeOk = true;
+                            }
+                            break;
+                        case FeedStatus::InProgress:
+                            if (feedRes.chunkIndex == 0) {
+                                owner.logger_.Info(
+                                    "[分片重组] 开始接收分片消息 msgId=" + std::to_string(feedRes.msgId) +
+                                    " (共 " + std::to_string(feedRes.totalChunks) + " 帧)");
+                            }
+                            writeOk = true;
+                            break;
+                        case FeedStatus::DroppedInvalid:
+                            owner.logger_.Warn(
+                                "[分片重组] 丢弃非法帧 (rawLen=" + std::to_string(raw.size()) + ")");
+                            writeOk = false;
+                            break;
+                        case FeedStatus::DroppedMismatch:
+                            owner.logger_.Warn(
+                                "[分片重组] 丢弃乱序或不匹配帧 msgId=" + std::to_string(feedRes.msgId) +
+                                " chunk=" + std::to_string(feedRes.chunkIndex) +
+                                "/" + std::to_string(feedRes.totalChunks));
+                            writeOk = false;
+                            break;
+                        case FeedStatus::DroppedOverflow:
+                            owner.logger_.Warn(
+                                "[分片重组] 消息超过 16 KB 上限，已清空半包并拒绝写入");
+                            writeOk = false;
+                            break;
                     }
                     if (req.Option() == GattWriteOption::WriteWithResponse) {
                         if (writeOk) {
@@ -488,12 +545,13 @@ struct BleGattServer::Impl {
         }
     }
 
-    void EnsureAdvertisingOnWorker(BleGattServer& owner, const std::string& reason) {
+    void EnsureAdvertisingOnWorker(BleGattServer& owner, const std::string& reason, bool forceRestart = false) {
         if (owner.stopping_.load() || !provider || !advParams) {
             return;
         }
-        // 先延迟等待短暂瞬态（如启动时 12ms 内 Aborted -> Started）自然稳定；若期间来了蓝牙开关等新命令立即唤醒让路
-        if (!InterruptibleSleep(owner, 800, /*wakeOnAnyCommand=*/true)) {
+        // 断连强制重播不可被同期的 SessionStatusChanged 命令打断（仅响应停止退出）
+        const int settleDelayMs = forceRestart ? 150 : 800;
+        if (!InterruptibleSleep(owner, settleDelayMs, /*wakeOnAnyCommand=*/!forceRestart)) {
             return;
         }
         if (owner.stopping_.load() || !provider || !advParams) {
@@ -512,9 +570,24 @@ struct BleGattServer::Impl {
             const auto st = provider.AdvertisementStatus();
             if (st == GattServiceProviderAdvertisementStatus::Started ||
                 st == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData) {
-                return;
+                if (!forceRestart) {
+                    return;
+                }
+                owner.logger_.Info(
+                    "[广播恢复] 触发源=" + reason + "，WinRT 状态仍为 " + AdvStatusName(st) +
+                    "，执行停播再重开以刷新硬件射频广播...");
+                try {
+                    provider.StopAdvertising();
+                } catch (const winrt::hresult_error& ex) {
+                    owner.logger_.Warn("[广播恢复] StopAdvertising 异常: " + FormatHResult(ex));
+                } catch (...) {
+                }
+                if (!InterruptibleSleep(owner, 120) || !provider) {
+                    return;
+                }
+            } else {
+                owner.logger_.Info("[广播恢复] 触发源=" + reason + "，当前状态=" + AdvStatusName(st) + "，尝试重新开启广播...");
             }
-            owner.logger_.Info("[广播恢复] 触发源=" + reason + "，当前状态=" + AdvStatusName(st) + "，尝试重新开启广播...");
             provider.StartAdvertising(advParams);
             if (!InterruptibleSleep(owner, 150) || !provider) {
                 return;
@@ -541,7 +614,7 @@ struct BleGattServer::Impl {
                 owner.logger_.Info("[连接断开] 设备已取消订阅/断开: " + WideToUtf8(prevName));
             }
             if (provider) {
-                EnsureAdvertisingOnWorker(owner, "客户端取消订阅");
+                EnsureAdvertisingOnWorker(owner, "客户端取消订阅", /*forceRestart=*/true);
                 owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
             }
             return;
@@ -690,14 +763,16 @@ struct BleGattServer::Impl {
         }
 
         if (!isClientConnected) {
+            ResetReassembler();
             return;
         }
         isClientConnected = false;
+        ResetReassembler();
         owner.logger_.Info(
             "[连接断开] 物理链路已断开 (" + source + "): " + WideToUtf8(displayName));
         if (provider) {
             owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
-            EnsureAdvertisingOnWorker(owner, "链路断开(" + source + ")");
+            EnsureAdvertisingOnWorker(owner, "链路断开(" + source + ")", /*forceRestart=*/true);
         }
     }
 

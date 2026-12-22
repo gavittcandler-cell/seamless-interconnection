@@ -24,6 +24,7 @@ class SeamlessApp : Application(), BleClientListener {
     private val logHistory = ArrayDeque<String>()
     private var uiListener: BleClientListener? = null
     private var pendingSendResultCallback: ((Boolean, Int, String) -> Unit)? = null
+    private var lastTileChannelReady: Boolean? = null
 
     var lastUiState: BleUiState = BleUiState()
         private set
@@ -81,6 +82,11 @@ class SeamlessApp : Application(), BleClientListener {
         mtu: Int?,
     ) {
         lastUiState = BleUiState(stateText, deviceName, address, bondState, mtu)
+        val nowReady = bleManager.isChannelReady()
+        if (lastTileChannelReady != nowReady) {
+            lastTileChannelReady = nowReady
+            SendClipboardTileService.requestRefresh(applicationContext)
+        }
         uiListener?.onStateChanged(stateText, deviceName, address, bondState, mtu)
     }
 
@@ -109,6 +115,10 @@ class SeamlessApp : Application(), BleClientListener {
             "连接电脑超时，请检查电脑端服务"
         } else if (status == BleClientManager.STATUS_BLUETOOTH_OFF) {
             "蓝牙已关闭，投送已取消"
+        } else if (status == BleClientManager.STATUS_PAYLOAD_TOO_LARGE) {
+            "文本超过 16 KB 上限，暂不支持蓝牙投送"
+        } else if (status == BleClientManager.STATUS_PAYLOAD_EMPTY) {
+            "剪贴板为空"
         } else {
             "投送失败 (status=$status)，请检查电脑端服务"
         }

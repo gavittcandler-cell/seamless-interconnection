@@ -1,22 +1,41 @@
 package com.seamless.interconnection
 
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
+import java.lang.ref.WeakReference
 
 /**
- * 下拉快捷设置磁贴（M2 范围：不做多态状态切换，仅提供固定可点击的剪贴板投送入口）。
+ * 下拉快捷设置磁贴（M8：按通道就绪态显示高亮/暗淡，长按通过标准 Intent 打开主界面）。
  */
 class SendClipboardTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        activeInstance = WeakReference(this)
+        syncTileState()
+    }
+
+    override fun onStopListening() {
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
+        super.onStopListening()
+    }
+
+    private fun syncTileState() {
         val tile = qsTile ?: return
+        val app = application as SeamlessApp
+        val ready = app.bleManager.isChannelReady()
         tile.label = "投送剪贴板"
-        tile.state = Tile.STATE_ACTIVE
+        tile.state = if (ready) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()
     }
 
@@ -69,5 +88,23 @@ class SendClipboardTileService : TileService() {
         private const val TAG = "SendClipboardTile"
         private const val REQUEST_CODE_SEND = 1001
         private const val REQUEST_CODE_MAIN = 1002
+        private val mainHandler = Handler(Looper.getMainLooper())
+        @Volatile
+        private var activeInstance: WeakReference<SendClipboardTileService>? = null
+
+        fun requestRefresh(context: Context) {
+            val active = activeInstance?.get()
+            if (active != null) {
+                mainHandler.post { activeInstance?.get()?.syncTileState() }
+            }
+            try {
+                requestListeningState(
+                    context.applicationContext,
+                    ComponentName(context.applicationContext, SendClipboardTileService::class.java),
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "requestListeningState failed: ${e.message}")
+            }
+        }
     }
 }

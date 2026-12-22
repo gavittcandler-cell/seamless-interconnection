@@ -4,6 +4,12 @@
 
 ![BLE Architecture](../assets/BLE_Architecture.png)
 
+BLE 降低功耗的三大特点：
+- 广播信道精简：把经典蓝牙 32 个查询信道精简为 3 个固定主广播信道，大幅缩短扫描发现、抗干扰重发与建连时的射频开启时间
+- 连接间隔休眠（`connInterval`）：建连后的整个维持期间采用类似 Doze 的极低占空比模式，双端只在每隔固定连接间隔（7.5 ms～4.0 s）的锚点瞬间唤醒收发，其余时间射频保持深度休眠。
+- 从机延迟（`connPeripheralLatency`）：在空闲无数据可发时，允许外设（Peripheral）合法连续跳过最多 N 个连接事件不唤醒监听，而不触发连接超时断开；一旦有数据需要上报再在下一个锚点立刻唤醒，兼顾低响应延迟与外设端低功耗。
+
+
 ## 1. 分层与职责
 
 <table>
@@ -68,7 +74,7 @@
       <td>Link Layer</td>
       <td>建立和维护两台设备之间的连接</td>
       <td></td>
-      <td>LL_VERSION_IND 版本握手、LE 建连（初始连接事件超时失败）</td>
+      <td>LL_VERSION_IND 版本握手、LE 建连（初始连接事件超时失败）；<br>可连接广播生命周期：可连接广播在建连之后，按照BLE规范关闭广播；连接中断后，硬件不会自行重新发起广播</td>
     </tr>
     <tr>
       <td>PHY</td>
@@ -78,8 +84,6 @@
     </tr>
   </tbody>
 </table>
-
-
 
 ## 2. 建连流程
 
@@ -147,6 +151,13 @@ Android 端 BLE 通道可用性依赖链：
       <td>Android侧的toast提示逻辑出错</td>
       <td>对Android源码中toast触发条件进行审查</td>
       <td><a href="../worklogs/M3_磁贴无感读取和投送.md">异步回执排查</a></td>
+    </tr>
+    <tr>
+      <td>手机断连后 Windows 端仍显示「广播中」，但手机端无法自动回连且主动扫描无广播</td>
+      <td>Application</td>
+      <td>BLE规范：可连接广播建连后，硬件自动停止广播<br>Windows蓝牙协议栈：接收到断连回调之后，既不更新广播状态，也不重发广播指令，如WinRT <code>AdvertisementStatus()</code> 缓存态仍为 <code>Started</code></td>
+      <td>手机端主动扫描确认空中无广播包，同时对照 Windows 日志无重开广播记录</td>
+      <td><a href="../worklogs/M8_传输协议帧化与交互状态收口.md">M8 断连假广播排查</a></td>
     </tr>
   </tbody>
 </table>

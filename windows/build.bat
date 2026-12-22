@@ -36,6 +36,7 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\single_instance.cpp" ^
     "%SCRIPT_DIR%src\autostart_manager.cpp" ^
     "%SCRIPT_DIR%src\clipboard_writer.cpp" ^
+    "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%src\ble_gatt_server.cpp" ^
     "%SCRIPT_DIR%src\tray_app.cpp" ^
@@ -57,6 +58,7 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\test\\" ^
     "%SCRIPT_DIR%src\single_instance.cpp" ^
     "%SCRIPT_DIR%src\autostart_manager.cpp" ^
     "%SCRIPT_DIR%src\clipboard_writer.cpp" ^
+    "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%tests\unit_tests.cpp" ^
     /Fe:"%BUILD_DIR%\SeamlessTests.exe" ^

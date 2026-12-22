@@ -172,6 +172,7 @@ class BleClientManagerTest {
         `when`(g.setCharacteristicNotification(mockCharacteristic, true)).thenReturn(true)
         `when`(g.writeDescriptor(eq(mockCccd), any(ByteArray::class.java))).thenReturn(0)
         `when`(g.writeCharacteristic(eq(mockCharacteristic), any(ByteArray::class.java), anyInt())).thenReturn(0)
+        `when`(g.requestConnectionPriority(anyInt())).thenReturn(true)
         return g
     }
 
@@ -588,11 +589,13 @@ class BleClientManagerTest {
         val cb2 = cbCaptor.allValues.last()
         connectAndBecomeReady(gatt2, cb2)
 
+        val payloadCaptor = ArgumentCaptor.forClass(ByteArray::class.java)
         verify(gatt2, times(1)).writeCharacteristic(
             eq(mockCharacteristic),
-            eq("clip_after_freeze".toByteArray(Charsets.UTF_8)),
+            payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
+        assertEquals("clip_after_freeze", FrameCodec.decodeFrame(payloadCaptor.value)!!.payload.toString(Charsets.UTF_8))
         cb2.onCharacteristicWrite(gatt2, mockCharacteristic, BluetoothGatt.GATT_SUCCESS)
         idleMain()
         assertEquals(1, listener.sentEvents.size)
@@ -627,11 +630,13 @@ class BleClientManagerTest {
 
         val cb2 = cbCaptor.allValues.last()
         connectAndBecomeReady(gatt2, cb2)
+        val payloadCaptor = ArgumentCaptor.forClass(ByteArray::class.java)
         verify(gatt2, times(1)).writeCharacteristic(
             eq(mockCharacteristic),
-            eq("clip_connid_null".toByteArray(Charsets.UTF_8)),
+            payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
+        assertEquals("clip_connid_null", FrameCodec.decodeFrame(payloadCaptor.value)!!.payload.toString(Charsets.UTF_8))
     }
 
     @Test
@@ -659,11 +664,13 @@ class BleClientManagerTest {
 
         val cb2 = cbCaptor.allValues.last()
         connectAndBecomeReady(gatt2, cb2)
+        val payloadCaptor = ArgumentCaptor.forClass(ByteArray::class.java)
         verify(gatt2, times(1)).writeCharacteristic(
             eq(mockCharacteristic),
-            eq("clip_dead_binder".toByteArray(Charsets.UTF_8)),
+            payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
+        assertEquals("clip_dead_binder", FrameCodec.decodeFrame(payloadCaptor.value)!!.payload.toString(Charsets.UTF_8))
     }
 
     @Test
@@ -692,11 +699,13 @@ class BleClientManagerTest {
 
         val cb2 = cbCaptor.allValues.last()
         connectAndBecomeReady(gatt2, cb2)
+        val payloadCaptor = ArgumentCaptor.forClass(ByteArray::class.java)
         verify(gatt2, times(1)).writeCharacteristic(
             eq(mockCharacteristic),
-            eq("clip_service_not_bound".toByteArray(Charsets.UTF_8)),
+            payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
+        assertEquals("clip_service_not_bound", FrameCodec.decodeFrame(payloadCaptor.value)!!.payload.toString(Charsets.UTF_8))
     }
 
     // ==================== 失效模式 3 & 7：链路复用与 onServiceChanged ====================
@@ -733,11 +742,13 @@ class BleClientManagerTest {
         cb.onDescriptorWrite(gatt, mockCccd, BluetoothGatt.GATT_SUCCESS)
         idleMain()
 
+        val payloadCaptor = ArgumentCaptor.forClass(ByteArray::class.java)
         verify(gatt, times(1)).writeCharacteristic(
             eq(mockCharacteristic),
-            eq("clip_reuse_link".toByteArray(Charsets.UTF_8)),
+            payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
+        assertEquals("clip_reuse_link", FrameCodec.decodeFrame(payloadCaptor.value)!!.payload.toString(Charsets.UTF_8))
     }
 
     @Test
@@ -985,7 +996,15 @@ class BleClientManagerTest {
             payloadCaptor.capture(),
             eq(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT),
         )
-        assertEquals(listOf(512, 88, 512, 88), payloadCaptor.allValues.map { it.size })
+        // 每帧 8 字节帧头 + 最多 504 字节数据区：600 B 拆为 (8+504=512 B) + (8+96=104 B)
+        assertEquals(listOf(512, 104, 512, 104), payloadCaptor.allValues.map { it.size })
+        val f0 = FrameCodec.decodeFrame(payloadCaptor.allValues[0])!!
+        val f1 = FrameCodec.decodeFrame(payloadCaptor.allValues[1])!!
+        val f2 = FrameCodec.decodeFrame(payloadCaptor.allValues[2])!!
+        val f3 = FrameCodec.decodeFrame(payloadCaptor.allValues[3])!!
+        assertEquals(f0.msgId, f1.msgId)
+        assertEquals(f2.msgId, f3.msgId)
+        assertEquals((f0.msgId + 1) and 0xFFFF, f2.msgId)
         assertEquals(2, listener.sentEvents.size)
         assertEquals(msg1, listener.sentEvents[0].text)
         assertEquals(600, listener.sentEvents[0].byteLength)
@@ -1210,5 +1229,105 @@ class BleClientManagerTest {
         verify(gatt1, atLeastOnce()).close()
         assertTrue(manager.isChannelReady())
         assertEquals(pc2Address, manager.getActiveSavedAddress())
+    }
+
+    @Test
+    fun test16_payloadOver16Kb_rejectedBeforeConnectAndWrite() {
+        val gatt = createMockGatt()
+        val cbCaptor = bindConnectGattSequence(mockDevice, gatt)
+        manager.reconnectLastBondedSilent()
+        connectAndBecomeReady(gatt, cbCaptor.value)
+
+        val oversized = "A".repeat(FrameCodec.MAX_MESSAGE_BYTES + 1)
+        assertTrue(manager.sendTextOrConnectAndSend(oversized))
+        idleMain()
+
+        verify(gatt, never()).writeCharacteristic(
+            eq(mockCharacteristic),
+            any(ByteArray::class.java),
+            anyInt(),
+        )
+        assertEquals(1, listener.sentEvents.size)
+        assertFalse(listener.sentEvents.single().success)
+        assertEquals(BleClientManager.STATUS_PAYLOAD_TOO_LARGE, listener.sentEvents.single().status)
+    }
+
+    @Test
+    fun test17_shortMessageBelow10Chunks_doesNotRequestHighPriority() {
+        val gatt = createMockGatt()
+        val cbCaptor = bindConnectGattSequence(mockDevice, gatt)
+        manager.reconnectLastBondedSilent()
+        val cb = cbCaptor.value
+        connectAndBecomeReady(gatt, cb)
+
+        // 9 帧 = 9 * 504 B = 4536 B，低于 10 帧阈值，不应触发连接优先级切换
+        val nineChunks = "A".repeat(9 * 504)
+        assertTrue(manager.sendText(nineChunks))
+        repeat(9) {
+            cb.onCharacteristicWrite(gatt, mockCharacteristic, BluetoothGatt.GATT_SUCCESS)
+            idleMain()
+        }
+
+        verify(gatt, never()).requestConnectionPriority(anyInt())
+        assertEquals(1, listener.sentEvents.size)
+        assertTrue(listener.sentEvents.single().success)
+    }
+
+    @Test
+    fun test18_longMessageAtLeast10Chunks_requestsHighAndDebouncesFallback5s() {
+        val gatt = createMockGatt()
+        val cbCaptor = bindConnectGattSequence(mockDevice, gatt)
+        manager.reconnectLastBondedSilent()
+        val cb = cbCaptor.value
+        connectAndBecomeReady(gatt, cb)
+
+        // 10 帧 = 10 * 504 B = 5040 B，发出首帧时立刻申请 HIGH
+        val tenChunks = "B".repeat(10 * 504)
+        assertTrue(manager.sendText(tenChunks))
+        verify(gatt, times(1)).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+
+        repeat(10) {
+            cb.onCharacteristicWrite(gatt, mockCharacteristic, BluetoothGatt.GATT_SUCCESS)
+            idleMain()
+        }
+        verify(gatt, never()).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+
+        // 3 秒后发一条新消息：应取消上次 5 秒倒计时、直接复用当前 HIGH（不重复请求 HIGH）
+        advanceMain(3000L)
+        verify(gatt, never()).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+
+        assertTrue(manager.sendText("follow_up_within_5s"))
+        cb.onCharacteristicWrite(gatt, mockCharacteristic, BluetoothGatt.GATT_SUCCESS)
+        idleMain()
+        verify(gatt, times(1)).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+
+        // 再过 4 秒（距上次发送 4 秒）仍保持 HIGH，满 5 秒后自动回退 BALANCED
+        advanceMain(4000L)
+        verify(gatt, never()).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+        advanceMain(1000L)
+        verify(gatt, times(1)).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+    }
+
+    @Test
+    fun test19_disconnectDuringHighPriorityFallbackWindow_cancelsTimerWithoutBalancedCall() {
+        val gatt = createMockGatt()
+        val cbCaptor = bindConnectGattSequence(mockDevice, gatt)
+        manager.reconnectLastBondedSilent()
+        val cb = cbCaptor.value
+        connectAndBecomeReady(gatt, cb)
+
+        val tenChunks = "C".repeat(10 * 504)
+        assertTrue(manager.sendText(tenChunks))
+        repeat(10) {
+            cb.onCharacteristicWrite(gatt, mockCharacteristic, BluetoothGatt.GATT_SUCCESS)
+            idleMain()
+        }
+        verify(gatt, times(1)).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+
+        // 2 秒后主动断开，5 秒防抖计时器应被取消，不再对已关闭 GATT 调用 BALANCED
+        advanceMain(2000L)
+        manager.disconnect()
+        advanceMain(5000L)
+        verify(gatt, never()).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
     }
 }
