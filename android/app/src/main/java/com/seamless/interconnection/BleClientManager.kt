@@ -107,6 +107,8 @@ class BleClientManager(
 
     private var pendingReconnectRunnable: Runnable? = null
     private var pendingConnectOrPairRunnable: Runnable? = null
+    private var pendingAutoConnectStartRunnable: Runnable? = null
+    private val pendingStandbyConnectRunnables = ArrayList<Runnable>()
     private var mtuTimeoutRunnable: Runnable? = null
     private var serviceDiscoverTimeoutRunnable: Runnable? = null
     private var initRetryRunnable: Runnable? = null
@@ -795,7 +797,7 @@ class BleClientManager(
                 }
             }
             pendingConnectOrPairRunnable = task
-            mainHandler.postDelayed(task, 200L)
+            mainHandler.postDelayed(task, GATT_CLEANUP_BUFFER_MS)
         } else {
             log("目标设备未配对 (${bondStateName(bondState)})，启动独立配对流程: ${device.name ?: device.address}")
             startPairingFlow(device)
@@ -1012,9 +1014,28 @@ class BleClientManager(
             return true
         }
 
+        val hadOldGatt = gatt != null || standbyAutoGatts.isNotEmpty()
         closeStandbyAutoConnectGatts()
-        log("[串行投送] 通道未就绪，暂存剪贴板 ($payloadBytes B) 并发起立即直连 (autoConnect=false)...")
-        connectGattInternal(matched, autoConnect = false)
+        if (hadOldGatt) {
+            closeGattSafely()
+            cancelPendingConnectOrPair()
+            log("[串行投送] 通道未就绪，已清理旧句柄并暂存剪贴板 ($payloadBytes B)，${GATT_CLEANUP_BUFFER_MS}ms 后发起直连 (autoConnect=false)...")
+            val task = Runnable {
+                pendingConnectOrPairRunnable = null
+                if (queuedSendText != null &&
+                    !isManuallyDisconnected(matched.address) &&
+                    !hasActivePairingInProgress() &&
+                    adapter?.isEnabled == true
+                ) {
+                    connectGattInternal(matched, autoConnect = false)
+                }
+            }
+            pendingConnectOrPairRunnable = task
+            mainHandler.postDelayed(task, GATT_CLEANUP_BUFFER_MS)
+        } else {
+            log("[串行投送] 通道未就绪，暂存剪贴板 ($payloadBytes B) 并发起立即直连 (autoConnect=false)...")
+            connectGattInternal(matched, autoConnect = false)
+        }
         return true
     }
 
@@ -1675,7 +1696,22 @@ class BleClientManager(
         }
     }
 
+    private fun cancelPendingStandbyConnects() {
+        if (pendingStandbyConnectRunnables.isEmpty()) return
+        for (task in pendingStandbyConnectRunnables) {
+            mainHandler.removeCallbacks(task)
+        }
+        pendingStandbyConnectRunnables.clear()
+    }
+
+    private fun cancelPendingAutoConnectStart() {
+        pendingAutoConnectStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoConnectStartRunnable = null
+    }
+
     private fun closeStandbyAutoConnectGatts() {
+        cancelPendingStandbyConnects()
+        cancelPendingAutoConnectStart()
         if (standbyAutoGatts.isEmpty()) return
         val copy = standbyAutoGatts.values.toList()
         standbyAutoGatts.clear()
@@ -1736,25 +1772,63 @@ class BleClientManager(
             log("[静默建连] 未找到可自动回连的已配对电脑（未配对或均已手动断开）")
             return false
         }
+        val hadExistingHandles = gatt != null || standbyAutoGatts.isNotEmpty()
         closeStandbyAutoConnectGatts()
         val primary = candidates.first()
         currentDevice = primary
         log("[静默建连] 命中 ${candidates.size} 台已配对候选电脑，主等待=${primary.name ?: primary.address}")
-        connectGattInternal(primary, autoConnect = true)
 
-        for (i in 1 until candidates.size) {
-            val extra = candidates[i]
-            val addrKey = extra.address.uppercase()
-            val extraGatt = try {
-                extra.connectGatt(context, true, standbyGattCallback, BluetoothDevice.TRANSPORT_LE)
-            } catch (e: RuntimeException) {
-                log("[多设备待命] 为 ${extra.name ?: addrKey} 挂起 autoConnect=true 异常: ${e.message}")
-                null
+        val launchCandidates = {
+            connectGattInternal(primary, autoConnect = true)
+
+            // 规避 Android 蓝牙栈 le_address_manager 与 le_impl 在毫秒级重入修改 Filter Accept List 时
+            // 触发暂停/恢复协调缺陷、导致自动回连状态机滞留在 ConnectabilityState::DISARMED，
+            // 多台待命设备必须按固定间隔错峰串行挂起。
+            for (i in 1 until candidates.size) {
+                val extra = candidates[i]
+                val addrKey = extra.address.uppercase()
+                val delayMs = i * STANDBY_STAGGER_DELAY_MS
+                var standbyTask: Runnable? = null
+                standbyTask = Runnable {
+                    standbyTask?.let { pendingStandbyConnectRunnables.remove(it) }
+                    if (isChannelReady || isInitializing || hasActivePairingInProgress() ||
+                        adapter?.isEnabled != true || isManuallyDisconnected(addrKey) ||
+                        gatt?.device?.address.equals(extra.address, ignoreCase = true) ||
+                        standbyAutoGatts.containsKey(addrKey)
+                    ) {
+                        return@Runnable
+                    }
+                    val extraGatt = try {
+                        extra.connectGatt(context, true, standbyGattCallback, BluetoothDevice.TRANSPORT_LE)
+                    } catch (e: RuntimeException) {
+                        log("[多设备待命] 为 ${extra.name ?: addrKey} 挂起 autoConnect=true 异常: ${e.message}")
+                        null
+                    }
+                    if (extraGatt != null) {
+                        standbyAutoGatts[addrKey] = extraGatt
+                        log("[多设备待命] 已同步挂起底层 autoConnect=true 等待: ${extra.name ?: addrKey}")
+                    }
+                }
+                pendingStandbyConnectRunnables.add(standbyTask)
+                mainHandler.postDelayed(standbyTask, delayMs)
             }
-            if (extraGatt != null) {
-                standbyAutoGatts[addrKey] = extraGatt
-                log("[多设备待命] 已同步挂起底层 autoConnect=true 等待: ${extra.name ?: addrKey}")
+        }
+
+        if (hadExistingHandles) {
+            closeGattSafely()
+            notifyState("等待靠近自动回连...", primary)
+            val startTask = Runnable {
+                pendingAutoConnectStartRunnable = null
+                if (!hasActivePairingInProgress() && adapter?.isEnabled == true &&
+                    !isManuallyDisconnected(primary.address)
+                ) {
+                    launchCandidates()
+                }
             }
+            pendingAutoConnectStartRunnable = startTask
+            mainHandler.postDelayed(startTask, GATT_CLEANUP_BUFFER_MS)
+        } else {
+            launchCandidates()
         }
         return true
     }
@@ -1779,6 +1853,7 @@ class BleClientManager(
     private fun closeGattSafely() {
         cancelPendingReconnect()
         cancelPendingConnectOrPair()
+        cancelPendingAutoConnectStart()
         cancelL4Timers()
         cancelPriorityFallback()
         isHighPriorityActive = false
@@ -2176,6 +2251,10 @@ class BleClientManager(
         private const val SERVICE_DISCOVER_TIMEOUT_MS = 3000L
         private const val INIT_RETRY_DELAY_MS = 300L
         private const val BT_ON_RECONNECT_DELAY_MS = 500L
+        // 底层蓝牙栈完成一次「暂停监听 → 改 Filter Accept List → 恢复监听」约 80~120 ms，
+        // 为注销旧句柄与多台待命设备挂起统一留出 300 ms 错峰缓冲，避免状态机重入滞留 DISARMED。
+        private const val GATT_CLEANUP_BUFFER_MS = 300L
+        private const val STANDBY_STAGGER_DELAY_MS = 300L
         private const val SCAN_STALE_TIMEOUT_MS = 2000L
         private const val SCAN_PRUNE_CHECK_MS = 500L
         private const val MAX_INIT_RETRIES = 2

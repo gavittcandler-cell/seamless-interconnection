@@ -945,9 +945,9 @@ class BleClientManagerTest {
         manager.reconnectLastBondedSilent()
         val cb1 = cbCaptor.value
 
-        // 点磁贴触发直连，切换到新对象 gatt2 并建连就绪
+        // 点磁贴触发直连，清理旧句柄 300ms 缓冲后切换到新对象 gatt2 并建连就绪
         manager.sendTextOrConnectAndSend("trigger_new_gatt")
-        idleMain()
+        advanceMain(300L)
         `when`(mockBluetoothManager.getConnectionState(mockDevice, BluetoothProfile.GATT))
             .thenReturn(BluetoothProfile.STATE_CONNECTED)
         val cb2 = cbCaptor.allValues.last()
@@ -1194,6 +1194,8 @@ class BleClientManagerTest {
         val pc2Name = "Laptop-Office"
         val mockDevice2 = createMockDevice(pc2Address, pc2Name, BluetoothDevice.BOND_BONDED)
         `when`(mockAdapter.bondedDevices).thenReturn(setOf(mockDevice, mockDevice2))
+        `when`(mockBluetoothManager.getConnectionState(mockDevice, BluetoothProfile.GATT))
+            .thenReturn(BluetoothProfile.STATE_DISCONNECTED)
         `when`(mockBluetoothManager.getConnectionState(mockDevice2, BluetoothProfile.GATT))
             .thenReturn(BluetoothProfile.STATE_CONNECTED)
 
@@ -1206,7 +1208,7 @@ class BleClientManagerTest {
         bindConnectGattSequence(mockDevice, gatt1)
         val cb2Captor = bindConnectGattSequence(mockDevice2, gatt2)
 
-        // 无活跃连接时静默回连：应同时对 PC1 和 PC2 挂起 autoConnect=true
+        // 无活跃连接时静默回连：主等待 PC1 立即挂起，待命 PC2 延后 300 ms 错峰挂起
         assertTrue(manager.reconnectLastBondedSilent())
         verify(mockDevice, times(1)).connectGatt(
             any(Context::class.java),
@@ -1214,6 +1216,14 @@ class BleClientManagerTest {
             any(BluetoothGattCallback::class.java),
             eq(BluetoothDevice.TRANSPORT_LE),
         )
+        verify(mockDevice2, never()).connectGatt(
+            any(Context::class.java),
+            anyBoolean(),
+            any(BluetoothGattCallback::class.java),
+            anyInt(),
+        )
+
+        advanceMain(300L)
         verify(mockDevice2, times(1)).connectGatt(
             any(Context::class.java),
             eq(true),
@@ -1329,5 +1339,74 @@ class BleClientManagerTest {
         manager.disconnect()
         advanceMain(5000L)
         verify(gatt, never()).requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+    }
+
+    @Test
+    fun test20_sendTimeoutFallback_buffersCleanupAndStaggersStandbyConnects() {
+        val pc2Address = "EC:1A:C3:55:99:77"
+        val pc2Name = "Laptop-Backup"
+        val mockDevice2 = createMockDevice(pc2Address, pc2Name, BluetoothDevice.BOND_BONDED)
+        `when`(mockAdapter.bondedDevices).thenReturn(setOf(mockDevice, mockDevice2))
+        `when`(mockBluetoothManager.getConnectionState(mockDevice, BluetoothProfile.GATT))
+            .thenReturn(BluetoothProfile.STATE_DISCONNECTED)
+
+        val prefs = baseApp.getSharedPreferences(BleConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        SavedDeviceStore.upsert(prefs, pcAddress, pcName, makeActive = true)
+        SavedDeviceStore.upsert(prefs, pc2Address, pc2Name, makeActive = false)
+
+        val directGatt = createMockGatt(mockDevice)
+        val autoGatt1 = createMockGatt(mockDevice)
+        val autoGatt2 = createMockGatt(mockDevice2)
+        bindConnectGattSequence(mockDevice, directGatt, autoGatt1)
+        bindConnectGattSequence(mockDevice2, autoGatt2)
+
+        // 发起串行投送（冷启动直接发起 autoConnect=false 直连）
+        assertTrue(manager.sendTextOrConnectAndSend("hello", connectTimeoutMs = 5000L))
+        verify(mockDevice, times(1)).connectGatt(
+            any(Context::class.java),
+            eq(false),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
+
+        // 5 秒直连超时：应先关闭超时直连句柄，且不立即在同一毫秒发起 autoConnect=true
+        advanceMain(5000L)
+        verify(directGatt, atLeastOnce()).close()
+        verify(mockDevice, never()).connectGatt(
+            any(Context::class.java),
+            eq(true),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
+        verify(mockDevice2, never()).connectGatt(
+            any(Context::class.java),
+            eq(true),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
+
+        // 300 ms 缓冲后挂起首台 PC1（autoConnect=true），此时 PC2 仍未挂起
+        advanceMain(300L)
+        verify(mockDevice, times(1)).connectGatt(
+            any(Context::class.java),
+            eq(true),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
+        verify(mockDevice2, never()).connectGatt(
+            any(Context::class.java),
+            eq(true),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
+
+        // 再过 300 ms 后错峰挂起第 2 台 PC2（autoConnect=true）
+        advanceMain(300L)
+        verify(mockDevice2, times(1)).connectGatt(
+            any(Context::class.java),
+            eq(true),
+            any(BluetoothGattCallback::class.java),
+            eq(BluetoothDevice.TRANSPORT_LE),
+        )
     }
 }

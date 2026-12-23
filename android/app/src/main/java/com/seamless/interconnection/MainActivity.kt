@@ -853,6 +853,17 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     private fun sendClipboardFromUi(targetAddress: String? = null) {
+        if (!bleManager.isBluetoothEnabled()) {
+            showSnackbar("蓝牙已关闭，请先开启系统蓝牙")
+            return
+        }
+        if (!bleManager.isChannelReady() ||
+            (targetAddress != null && !bleManager.getActiveSavedAddress().equals(targetAddress, ignoreCase = true))
+        ) {
+            app.recordLog("[前台投送] 当前未连接目标电脑，提示用户先点击重新连接")
+            showSnackbar("当前未连接该电脑，请先点击重新连接")
+            return
+        }
         val text = ClipboardHelper.readLatestText(this)
         if (text == null) {
             app.recordLog("[前台投送] 剪贴板为空")
@@ -860,20 +871,16 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             return
         }
         val byteLen = text.toByteArray(Charsets.UTF_8).size
+        if (byteLen > FrameCodec.MAX_MESSAGE_BYTES) {
+            app.recordLog("[前台投送] 文本长度 $byteLen B 超过 16 KB 上限")
+            showSnackbar("文本超过 16 KB 上限，暂不支持蓝牙投送")
+            return
+        }
         app.recordLog("[前台投送] 读取剪贴板 ($byteLen B): $text")
 
-        val accepted = bleManager.sendTextOrConnectAndSend(text, targetAddress = targetAddress)
-        if (accepted) {
-            if (!bleManager.isChannelReady()) {
-                showSnackbar("正在连接电脑，就绪后自动投送...")
-            }
-        } else {
-            val hint = if (!bleManager.isBluetoothEnabled()) {
-                "蓝牙已关闭，请先开启系统蓝牙"
-            } else {
-                "目标电脑未配对或不可用，请先完成配对"
-            }
-            showSnackbar(hint)
+        val sent = bleManager.sendText(text, targetAddress = targetAddress)
+        if (!sent) {
+            showSnackbar("当前未连接该电脑，请先点击重新连接")
         }
     }
 
@@ -1404,7 +1411,13 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     private fun showSnackbar(message: String, duration: Int = Snackbar.LENGTH_SHORT) {
-        Snackbar.make(rootCoordinator, message, duration)
+        val activeDialog = listOfNotNull(detailDialog, scanDialog, pendingDialog)
+            .firstOrNull { it.isShowing }
+        val anchor: View = activeDialog?.window?.decorView
+            ?.findViewById<View>(com.google.android.material.R.id.coordinator)
+            ?: activeDialog?.window?.decorView?.findViewById(android.R.id.content)
+            ?: rootCoordinator
+        Snackbar.make(anchor, message, duration)
             .setBackgroundTint(getColor(R.color.snackbar_bg))
             .setTextColor(getColor(R.color.snackbar_text))
             .show()
