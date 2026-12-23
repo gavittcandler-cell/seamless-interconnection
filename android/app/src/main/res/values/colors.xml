@@ -4,7 +4,7 @@
     <color name="surface_canvas">#FFFFFF</color>
     <color name="ic_launcher_background">#FAFBFD</color>
     <color name="surface_card">#FFFFFF</color>
-    <color name="surface_subtle">#F3F5F8</color>
+    <color name="surface_subtle">#EFF3F8</color>
     <color name="surface_card_stroke">#E5EAF2</color>
     <color name="surface_divider">#F1F5F9</color>
     <color name="top_bar_bg">#175CD3</color>
@@ -27,8 +27,14 @@
     <!-- 文字层级 -->
     <color name="text_primary">#111827</color>
     <color name="text_secondary">#526071</color>
-    <color name="text_tertiary">#8492A6</color>
+    <color name="text_tertiary">#64748B</color>
     <color name="icon_muted">#526071</color>
+
+    <!-- 按钮禁用态与中性描边 -->
+    <color name="btn_primary_disabled_bg">#E2E8F0</color>
+    <color name="btn_primary_disabled_text">#94A3B8</color>
+    <color name="btn_outline_stroke">#D8E0EB</color>
+    <color name="btn_outline_text">#526071</color>
 
     <!-- 克制低饱和语义状态色 -->
     <color name="status_ready_bg">#E6F6EE</color>

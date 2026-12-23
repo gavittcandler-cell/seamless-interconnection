@@ -161,6 +161,14 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     private var detailDialog: BottomSheetDialog? = null
     private var detailViews: DetailSheetViews? = null
     private var detailTargetAddress: String? = null
+    private var detailInlineFeedback: Pair<StatusCategory, String>? = null
+    private var detailLastStateKey: String? = null
+    private val detailFeedbackHideRunnable = Runnable {
+        detailInlineFeedback = null
+        val activeViews = detailViews ?: return@Runnable
+        val latest = findPairedDeviceByAddress(detailTargetAddress) ?: return@Runnable
+        renderDetailInlineFeedback(activeViews, latest)
+    }
     private var pendingDialog: BottomSheetDialog? = null
     private var pendingViews: PendingSheetViews? = null
     private var scanDialog: BottomSheetDialog? = null
@@ -509,47 +517,51 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         val content = LayoutInflater.from(this).inflate(R.layout.sheet_device_detail, null)
         dialog.setContentView(content)
 
+        val rootView = content.findViewById<View>(R.id.sheetDetailRoot)
+
         val views = DetailSheetViews(
+            root = rootView,
+            iconContainer = content.findViewById(R.id.detailIconContainer),
+            ivIcon = content.findViewById(R.id.ivDetailDeviceIcon),
             tvName = content.findViewById(R.id.tvDetailName),
             tvAddress = content.findViewById(R.id.tvDetailAddress),
             tvStatusBadge = content.findViewById(R.id.tvDetailStatusBadge),
-            tvStateLine = content.findViewById(R.id.tvDetailStateLine),
+            layoutInlineFeedback = content.findViewById(R.id.layoutDetailInlineFeedback),
+            ivFeedbackIcon = content.findViewById(R.id.ivDetailFeedbackIcon),
+            tvFeedbackText = content.findViewById(R.id.tvDetailFeedbackText),
             tvBond = content.findViewById(R.id.tvDetailBond),
             tvMtu = content.findViewById(R.id.tvDetailMtu),
             btnSend = content.findViewById(R.id.btnDetailSend),
-            rowSecondaryActions = content.findViewById(R.id.rowDetailSecondaryActions),
-            btnReconnect = content.findViewById(R.id.btnDetailReconnect),
             btnDisconnect = content.findViewById(R.id.btnDetailDisconnect),
+            vDangerDivider = content.findViewById(R.id.vDetailDangerDivider),
             btnRemove = content.findViewById(R.id.btnDetailRemove),
         )
 
         views.btnSend.applyTactilePress(0.97f)
-        views.btnReconnect.applyTactilePress(0.96f)
         views.btnDisconnect.applyTactilePress(0.96f)
 
         views.btnSend.setOnClickListener {
             it.performLightTapHaptic()
             val latest = findPairedDeviceByAddress(device.address) ?: device
-            if (latest.isActiveTarget) {
+            if (latest.isActiveTarget && latest.statusCategory == StatusCategory.READY) {
                 sendClipboardFromUi(latest.address)
-                bindDetailSheet(views, findPairedDeviceByAddress(device.address) ?: latest)
             } else {
                 connectSavedDeviceFromUi(latest.address, latest.name)
             }
         }
 
-        views.btnReconnect.setOnClickListener {
-            it.performLightTapHaptic()
-            val latest = findPairedDeviceByAddress(device.address) ?: device
-            connectSavedDeviceFromUi(latest.address, latest.name)
-        }
-
         views.btnDisconnect.setOnClickListener {
             it.performLightTapHaptic()
+            val latest = findPairedDeviceByAddress(device.address) ?: device
             isScanningUi = false
             bleManager.disconnect(device.address)
-            dialog.dismiss()
-            showSnackbar("已手动断开连接")
+            if (latest.isActiveTarget && latest.statusCategory == StatusCategory.BUSY) {
+                // 连接中点击「取消连接」停留在抽屉内，由状态回调切回未连接态
+                clearDetailInlineFeedback()
+            } else {
+                dialog.dismiss()
+                showSnackbar("已手动断开连接")
+            }
         }
 
         views.btnRemove.setOnClickListener {
@@ -559,9 +571,14 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             showSnackbar("已从设备列表中移除 ${device.name}")
         }
 
+        detailInlineFeedback = null
+        detailLastStateKey = null
         bindDetailSheet(views, device)
 
         dialog.setOnDismissListener {
+            bgFinishHandler.removeCallbacks(detailFeedbackHideRunnable)
+            detailInlineFeedback = null
+            detailLastStateKey = null
             detailDialog = null
             detailViews = null
             detailTargetAddress = null
@@ -577,24 +594,109 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     private fun bindDetailSheet(views: DetailSheetViews, device: PairedDeviceUi) {
+        val stateKey = "${device.isActiveTarget}|${device.statusCategory}|${device.shortBadgeText}"
+        if (detailLastStateKey != null && detailLastStateKey != stateKey) {
+            clearDetailInlineFeedback()
+        }
+        detailLastStateKey = stateKey
+
         views.tvName.text = device.name
         views.tvAddress.text = device.address
-        views.tvStateLine.text = "当前状态：${device.statusText}"
         applyStatusBadge(views.tvStatusBadge, device.statusCategory, device.shortBadgeText)
 
-        views.tvBond.text = BleClientManager.bondStateName(device.bondState)
-        views.tvMtu.text = device.mtu?.let { "$it B（载荷 ${it - 3} B）" } ?: "待协商"
-
-        if (device.isActiveTarget) {
-            views.btnSend.text = "读取剪贴板并立即投送"
-            views.btnSend.setIconResource(R.drawable.ic_send_paperplane)
-            views.rowSecondaryActions.isVisible = true
-        } else {
-            views.btnSend.text = "切换到此设备并连接"
-            views.btnSend.icon = null
-            views.rowSecondaryActions.isVisible = false
+        // 设备图标按状态动态着色，与首页列表保持一致
+        val (iconBgRes, iconTintRes) = when (device.statusCategory) {
+            StatusCategory.READY -> R.color.brand_container to R.color.brand_primary
+            StatusCategory.BUSY -> R.color.status_busy_bg to R.color.status_busy_text
+            StatusCategory.WARN -> R.color.status_warn_bg to R.color.status_warn_text
+            StatusCategory.IDLE -> R.color.status_idle_bg to R.color.status_idle_text
         }
+        views.iconContainer.backgroundTintList = ColorStateList.valueOf(getColor(iconBgRes))
+        views.ivIcon.imageTintList = ColorStateList.valueOf(getColor(iconTintRes))
+
+        views.tvBond.text = when (device.bondState) {
+            BluetoothDevice.BOND_BONDED -> "已配对"
+            BluetoothDevice.BOND_BONDING -> "配对中"
+            BluetoothDevice.BOND_NONE -> "未配对"
+            else -> "—"
+        }
+        views.tvMtu.text = if (device.statusCategory == StatusCategory.READY && device.mtu != null) {
+            "${device.mtu} B"
+        } else {
+            "—"
+        }
+
+        val btEnabled = bleManager.isBluetoothEnabled()
+
+        when {
+            device.isActiveTarget && device.statusCategory == StatusCategory.READY -> {
+                views.btnSend.isEnabled = true
+                views.btnSend.text = "读取剪贴板并立即投送"
+                views.btnSend.setIconResource(R.drawable.ic_send_paperplane)
+                views.btnDisconnect.isVisible = true
+                views.btnDisconnect.text = "断开连接"
+            }
+            device.isActiveTarget && device.statusCategory == StatusCategory.BUSY -> {
+                views.btnSend.isEnabled = false
+                views.btnSend.text = "正在连接…"
+                views.btnSend.icon = null
+                views.btnDisconnect.isVisible = true
+                views.btnDisconnect.text = "取消连接"
+            }
+            else -> {
+                views.btnSend.isEnabled = btEnabled
+                views.btnSend.text = "连接此设备"
+                views.btnSend.icon = null
+                views.btnDisconnect.isVisible = false
+            }
+        }
+
+        views.vDangerDivider.isVisible = device.isSavedInApp
         views.btnRemove.isVisible = device.isSavedInApp
+        renderDetailInlineFeedback(views, device)
+    }
+
+    private fun clearDetailInlineFeedback() {
+        bgFinishHandler.removeCallbacks(detailFeedbackHideRunnable)
+        detailInlineFeedback = null
+    }
+
+    private fun showDetailInlineFeedback(category: StatusCategory, message: String) {
+        val activeViews = detailViews ?: return
+        val latest = findPairedDeviceByAddress(detailTargetAddress) ?: return
+        bgFinishHandler.removeCallbacks(detailFeedbackHideRunnable)
+        detailInlineFeedback = category to message
+        renderDetailInlineFeedback(activeViews, latest)
+        bgFinishHandler.postDelayed(detailFeedbackHideRunnable, DETAIL_INLINE_FEEDBACK_DURATION_MS)
+    }
+
+    private fun renderDetailInlineFeedback(views: DetailSheetViews, device: PairedDeviceUi) {
+        val transient = detailInlineFeedback
+        val display: Pair<StatusCategory, String>? = when {
+            transient != null && device.statusCategory == StatusCategory.READY -> transient
+            // 未连接、连接中、蓝牙已关闭均不显示内联条；仅「需要处理」类异常显示具体原因
+            device.statusCategory == StatusCategory.WARN && bleManager.isBluetoothEnabled() ->
+                StatusCategory.WARN to device.statusText
+            else -> null
+        }
+
+        if (display == null) {
+            views.layoutInlineFeedback.isVisible = false
+            return
+        }
+
+        val (cat, msg) = display
+        val (bgRes, textRes) = when (cat) {
+            StatusCategory.READY -> R.color.status_ready_bg to R.color.status_ready_text
+            StatusCategory.BUSY -> R.color.status_busy_bg to R.color.status_busy_text
+            StatusCategory.WARN -> R.color.status_warn_bg to R.color.status_warn_text
+            StatusCategory.IDLE -> R.color.status_idle_bg to R.color.status_idle_text
+        }
+        views.layoutInlineFeedback.backgroundTintList = ColorStateList.valueOf(getColor(bgRes))
+        views.ivFeedbackIcon.imageTintList = ColorStateList.valueOf(getColor(textRes))
+        views.tvFeedbackText.setTextColor(getColor(textRes))
+        views.tvFeedbackText.text = msg
+        views.layoutInlineFeedback.isVisible = true
     }
 
     private fun connectSavedDeviceFromUi(address: String, name: String) {
@@ -607,8 +709,10 @@ class MainActivity : AppCompatActivity(), BleClientListener {
                 } else {
                     "无法连接 $name，请检查设备蓝牙状态"
                 }
-                showSnackbar(hint)
-            } else {
+                if (detailDialog?.isShowing != true) {
+                    showSnackbar(hint)
+                }
+            } else if (detailDialog?.isShowing != true) {
                 showSnackbar("正在连接 $name...")
             }
         }
@@ -853,34 +957,29 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     private fun sendClipboardFromUi(targetAddress: String? = null) {
-        if (!bleManager.isBluetoothEnabled()) {
-            showSnackbar("蓝牙已关闭，请先开启系统蓝牙")
-            return
-        }
-        if (!bleManager.isChannelReady() ||
+        if (!bleManager.isBluetoothEnabled() ||
+            !bleManager.isChannelReady() ||
             (targetAddress != null && !bleManager.getActiveSavedAddress().equals(targetAddress, ignoreCase = true))
         ) {
-            app.recordLog("[前台投送] 当前未连接目标电脑，提示用户先点击重新连接")
-            showSnackbar("当前未连接该电脑，请先点击重新连接")
             return
         }
         val text = ClipboardHelper.readLatestText(this)
         if (text == null) {
             app.recordLog("[前台投送] 剪贴板为空")
-            showSnackbar("剪贴板为空")
+            showDetailInlineFeedback(StatusCategory.IDLE, "剪贴板为空，暂无可投送内容")
             return
         }
         val byteLen = text.toByteArray(Charsets.UTF_8).size
         if (byteLen > FrameCodec.MAX_MESSAGE_BYTES) {
             app.recordLog("[前台投送] 文本长度 $byteLen B 超过 16 KB 上限")
-            showSnackbar("文本超过 16 KB 上限，暂不支持蓝牙投送")
+            showDetailInlineFeedback(StatusCategory.WARN, "文本超过 16 KB 上限，暂不支持蓝牙投送")
             return
         }
         app.recordLog("[前台投送] 读取剪贴板 ($byteLen B): $text")
 
         val sent = bleManager.sendText(text, targetAddress = targetAddress)
         if (!sent) {
-            showSnackbar("当前未连接该电脑，请先点击重新连接")
+            showDetailInlineFeedback(StatusCategory.WARN, "当前连接不可用，请重试")
         }
     }
 
@@ -965,6 +1064,7 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         bgFinishHandler.removeCallbacks(fgsGraceRunnable)
         bgFinishHandler.removeCallbacks(batteryRecheckRunnable)
         bgFinishHandler.removeCallbacks(bgFinishRunnable)
+        bgFinishHandler.removeCallbacks(detailFeedbackHideRunnable)
         detailDialog?.dismiss()
         pendingDialog?.dismiss()
         scanDialog?.dismiss()
@@ -1328,6 +1428,13 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         val detailTarget = findPairedDeviceByAddress(detailTargetAddress)
         if (activeDetail != null && detailTarget != null) {
             bindDetailSheet(activeDetail, detailTarget)
+            if (detailTarget.isActiveTarget && detailTarget.statusCategory == StatusCategory.READY) {
+                if (success) {
+                    showDetailInlineFeedback(StatusCategory.READY, "已投送（$byteLength B）")
+                } else {
+                    showDetailInlineFeedback(StatusCategory.WARN, "投送失败 (status=$status)")
+                }
+            }
         }
     }
 
@@ -1384,6 +1491,8 @@ class MainActivity : AppCompatActivity(), BleClientListener {
             return StatusCategory.WARN to "需要处理"
         }
         if (stateText.contains("连接中") ||
+            stateText.contains("已建连") ||
+            stateText.contains("协商") ||
             stateText.contains("重连") ||
             stateText.contains("回连") ||
             stateText.contains("配对中") ||
@@ -1411,13 +1520,7 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     }
 
     private fun showSnackbar(message: String, duration: Int = Snackbar.LENGTH_SHORT) {
-        val activeDialog = listOfNotNull(detailDialog, scanDialog, pendingDialog)
-            .firstOrNull { it.isShowing }
-        val anchor: View = activeDialog?.window?.decorView
-            ?.findViewById<View>(com.google.android.material.R.id.coordinator)
-            ?: activeDialog?.window?.decorView?.findViewById(android.R.id.content)
-            ?: rootCoordinator
-        Snackbar.make(anchor, message, duration)
+        Snackbar.make(rootCoordinator, message, duration)
             .setBackgroundTint(getColor(R.color.snackbar_bg))
             .setTextColor(getColor(R.color.snackbar_text))
             .show()
@@ -1461,16 +1564,20 @@ class MainActivity : AppCompatActivity(), BleClientListener {
     // ==================== 内部视图持有与列表适配器 ====================
 
     private data class DetailSheetViews(
+        val root: View,
+        val iconContainer: View,
+        val ivIcon: ImageView,
         val tvName: TextView,
         val tvAddress: TextView,
         val tvStatusBadge: TextView,
-        val tvStateLine: TextView,
+        val layoutInlineFeedback: View,
+        val ivFeedbackIcon: ImageView,
+        val tvFeedbackText: TextView,
         val tvBond: TextView,
         val tvMtu: TextView,
         val btnSend: MaterialButton,
-        val rowSecondaryActions: View,
-        val btnReconnect: MaterialButton,
         val btnDisconnect: MaterialButton,
+        val vDangerDivider: View,
         val btnRemove: MaterialButton,
     )
 
@@ -1626,6 +1733,7 @@ class MainActivity : AppCompatActivity(), BleClientListener {
         private const val TAG = "MainActivity"
         private const val AUTO_FINISH_BG_DELAY_MS = 30_000L
         private const val SCAN_NO_NEW_DEVICE_HINT_DELAY_MS = 5_000L
+        private const val DETAIL_INLINE_FEEDBACK_DURATION_MS = 3_000L
         private const val BATTERY_RECHECK_INTERVAL_MS = 300L
         private const val BATTERY_RECHECK_MAX_COUNT = 10
         const val EXTRA_REQUEST_BLE_PERMISSION = "extra_request_ble_permission"

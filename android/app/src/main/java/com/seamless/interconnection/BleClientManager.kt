@@ -790,6 +790,7 @@ class BleClientManager(
             cancelQueuedSendIfTargetMismatch(device.address)
             currentDevice = device
             log("目标设备已配对 (BOND_BONDED)，免确认直接建连: ${device.name ?: device.address}")
+            notifyState("连接中...", device)
             val task = Runnable {
                 pendingConnectOrPairRunnable = null
                 if (!isManuallyDisconnected(device.address)) {

@@ -26,8 +26,14 @@
     <!-- 文字层级 -->
     <color name="text_primary">#F1F5F9</color>
     <color name="text_secondary">#94A3B8</color>
-    <color name="text_tertiary">#64748B</color>
+    <color name="text_tertiary">#8292A8</color>
     <color name="icon_muted">#94A3B8</color>
+
+    <!-- 按钮禁用态与中性描边 -->
+    <color name="btn_primary_disabled_bg">#242D3D</color>
+    <color name="btn_primary_disabled_text">#64748B</color>
+    <color name="btn_outline_stroke">#334155</color>
+    <color name="btn_outline_text">#CBD5E1</color>
 
     <!-- 克制低饱和语义状态色 -->
     <color name="status_ready_bg">#102B20</color>
