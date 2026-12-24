@@ -1,4 +1,5 @@
 #include "../src/autostart_manager.h"
+#include "../src/bt_power_saving_checker.h"
 #include "../src/clipboard_writer.h"
 #include "../src/config_store.h"
 #include "../src/frame_reassembler.h"
@@ -339,6 +340,63 @@ void TestPairingNotificationCheckerRegistry() {
     RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
 }
 
+// 9. Windows 蓝牙适配器 WDF 节能断电注册表开关检测测试（使用独立临时子键）
+void TestBluetoothPowerSavingCheckerRegistry() {
+    const std::wstring testKey =
+        L"Software\\SeamlessInterconnection_BtPowerCheck_UnitTest_" + std::to_wstring(GetCurrentProcessId());
+    RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
+
+    // 键不存在时返回 false（缺少该选项时不显示菜单引导）
+    EXPECT_FALSE(seamless::IsWdfIdleInWorkingStateEnabled(HKEY_CURRENT_USER, testKey));
+
+    HKEY key = nullptr;
+    DWORD disp = 0;
+    EXPECT_EQ(
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            testKey.c_str(),
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &key,
+            &disp),
+        ERROR_SUCCESS);
+
+    // 键存在但缺少 IdleInWorkingState 值时返回 false
+    EXPECT_FALSE(seamless::IsWdfIdleInWorkingStateEnabled(HKEY_CURRENT_USER, testKey));
+
+    // 值为 0 时判定为已关闭（不显示菜单引导）
+    DWORD val = 0;
+    EXPECT_EQ(
+        RegSetValueExW(
+            key,
+            seamless::kBtIdleInWorkingStateValue,
+            0,
+            REG_DWORD,
+            reinterpret_cast<const BYTE*>(&val),
+            sizeof(val)),
+        ERROR_SUCCESS);
+    EXPECT_FALSE(seamless::IsWdfIdleInWorkingStateEnabled(HKEY_CURRENT_USER, testKey));
+
+    // 值为 1 时判定为已开启节能断电（显示菜单引导）
+    val = 1;
+    EXPECT_EQ(
+        RegSetValueExW(
+            key,
+            seamless::kBtIdleInWorkingStateValue,
+            0,
+            REG_DWORD,
+            reinterpret_cast<const BYTE*>(&val),
+            sizeof(val)),
+        ERROR_SUCCESS);
+    EXPECT_TRUE(seamless::IsWdfIdleInWorkingStateEnabled(HKEY_CURRENT_USER, testKey));
+
+    RegCloseKey(key);
+    RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str());
+}
+
 // 9. 分片协议编码、单帧/多帧含中文跨包重组与 16 KB 边界测试
 void TestFrameReassemblerValidAndUtf8Boundary() {
     seamless::FrameReassembler reassembler(5000);
@@ -473,6 +531,7 @@ int main() {
     RunTest("TestRollingLoggerRotation", TestRollingLoggerRotation);
     RunTest("TestRecoveryGuardDebounceAndReentrancy", TestRecoveryGuardDebounceAndReentrancy);
     RunTest("TestPairingNotificationCheckerRegistry", TestPairingNotificationCheckerRegistry);
+    RunTest("TestBluetoothPowerSavingCheckerRegistry", TestBluetoothPowerSavingCheckerRegistry);
     RunTest("TestFrameReassemblerValidAndUtf8Boundary", TestFrameReassemblerValidAndUtf8Boundary);
     RunTest("TestFrameReassemblerErrorAndTimeoutRecovery", TestFrameReassemblerErrorAndTimeoutRecovery);
 

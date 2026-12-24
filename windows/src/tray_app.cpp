@@ -1,4 +1,5 @@
 #include "tray_app.h"
+#include "bt_power_saving_checker.h"
 #include "pairing_notify_checker.h"
 #include "utf8_util.h"
 
@@ -31,6 +32,7 @@ constexpr UINT IDM_RESET_BLUETOOTH = 2005;
 constexpr UINT IDM_OPEN_LOG = 2006;
 constexpr UINT IDM_EXIT = 2007;
 constexpr UINT IDM_OPEN_PAIRING_SETTINGS = 2008;
+constexpr UINT IDM_OPEN_BT_POWER_SETTINGS = 2009;
 
 struct ClipboardDispatchPayload {
     std::wstring text;
@@ -231,6 +233,7 @@ int TrayApp::Run() {
 
     AddTrayIcon();
     CheckBluetoothPairingNotification(/*allowBalloon=*/true);
+    CheckBluetoothPowerSaving(/*allowBalloon=*/true);
 
     BleServerCallbacks callbacks;
     callbacks.onTextWritten = [this](const std::vector<uint8_t>& rawUtf8) {
@@ -294,6 +297,12 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (!OpenBluetoothPairingSettings(hwnd_)) {
                         logger_.Warn("[配对通知引导] 打开 bthprops.cpl 失败");
                     }
+                } else if (lastBalloonKind_ == ActiveBalloonKind::BluetoothPowerSavingEnabled) {
+                    lastBalloonKind_ = ActiveBalloonKind::None;
+                    logger_.Info("[蓝牙节能引导] 用户点击托盘通知，打开蓝牙适配器属性窗口");
+                    if (!OpenBluetoothPowerSavingSettings(hwnd_, btPowerSavingInstanceId_)) {
+                        logger_.Warn("[蓝牙节能引导] 打开蓝牙适配器属性窗口失败");
+                    }
                 }
             } else if (trayEvent == NIN_BALLOONTIMEOUT || trayEvent == NIN_BALLOONHIDE) {
                 lastBalloonKind_ = ActiveBalloonKind::None;
@@ -310,6 +319,7 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (snap.kind == BleStatusKind::Advertising) {
                 CheckBluetoothPairingNotification(/*allowBalloon=*/true);
+                CheckBluetoothPowerSaving(/*allowBalloon=*/true);
             }
             return 0;
         }
@@ -517,6 +527,33 @@ void TrayApp::CheckBluetoothPairingNotification(bool allowBalloon) {
     }
 }
 
+void TrayApp::CheckBluetoothPowerSaving(bool allowBalloon) {
+    const auto instanceId = FindBluetoothPowerSavingEnabledInstanceId();
+    if (!instanceId.has_value()) {
+        if (btPowerSavingPromptShown_) {
+            logger_.Info("[蓝牙节能检测] 检测到 USB 蓝牙适配器节能断电已关闭或不适用");
+            btPowerSavingPromptShown_ = false;
+        }
+        btPowerSavingInstanceId_.clear();
+        return;
+    }
+
+    btPowerSavingInstanceId_ = *instanceId;
+    if (!btPowerSavingPromptShown_) {
+        logger_.Warn(
+            "[蓝牙节能检测] 检测到 USB 蓝牙适配器开启了 IdleInWorkingState，"
+            "空闲时可能触发假广播态: " + WideToUtf8(btPowerSavingInstanceId_));
+    }
+    if (allowBalloon && !btPowerSavingPromptShown_) {
+        btPowerSavingPromptShown_ = true;
+        lastBalloonKind_ = ActiveBalloonKind::BluetoothPowerSavingEnabled;
+        ShowTrayNotification(
+            L"蓝牙适配器已开启节能断电",
+            L"空闲时可能导致假广播。点击此通知打开设备属性，在「电源管理」中取消勾选「允许计算机关闭此设备以节约电源」。",
+            NIIF_WARNING | NIIF_NOSOUND);
+    }
+}
+
 void TrayApp::ShowContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -528,11 +565,16 @@ void TrayApp::ShowContextMenu() {
     }
     const bool autostartOn = autostartManager_.IsEnabled();
     const bool pairingNotifyEnabled = IsBluetoothPairingNotificationEnabled();
+    const auto btPowerSavingInstanceId = FindBluetoothPowerSavingEnabledInstanceId();
+    btPowerSavingInstanceId_ = btPowerSavingInstanceId.value_or(L"");
 
     const std::wstring statusLabel = L"状态：" + snap.displayText;
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, statusLabel.c_str());
     if (!pairingNotifyEnabled) {
         AppendMenuW(menu, MF_STRING, IDM_OPEN_PAIRING_SETTINGS, L"开启蓝牙配对通知（未开启）");
+    }
+    if (btPowerSavingInstanceId.has_value()) {
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_BT_POWER_SETTINGS, L"关闭蓝牙节能断电（未关闭）");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
@@ -611,6 +653,13 @@ void TrayApp::OnCommand(UINT cmdId) {
             logger_.Info("[托盘菜单] 用户点击「开启蓝牙配对通知（未开启）」，打开 bthprops.cpl");
             if (!OpenBluetoothPairingSettings(hwnd_)) {
                 logger_.Warn("[托盘菜单] 打开 bthprops.cpl 失败");
+            }
+            break;
+
+        case IDM_OPEN_BT_POWER_SETTINGS:
+            logger_.Info("[托盘菜单] 用户点击「关闭蓝牙节能断电（未关闭）」，打开蓝牙适配器属性窗口");
+            if (!OpenBluetoothPowerSavingSettings(hwnd_, btPowerSavingInstanceId_)) {
+                logger_.Warn("[托盘菜单] 打开蓝牙适配器属性窗口失败");
             }
             break;
 

@@ -54,6 +54,7 @@ private:
         DWORD infoFlags = NIIF_INFO | NIIF_NOSOUND);
     void ShowContextMenu();
     void CheckBluetoothPairingNotification(bool allowBalloon);
+    void CheckBluetoothPowerSaving(bool allowBalloon);
 
     void OnCommand(UINT cmdId);
     void OnPowerBroadcast(WPARAM powerEvent);
@@ -78,6 +79,7 @@ private:
         None,
         Clipboard,
         PairingNotifyDisabled,
+        BluetoothPowerSavingEnabled,
     };
 
     HICON iconGreen_ = nullptr;
@@ -86,6 +88,8 @@ private:
     bool trayAdded_ = false;
     ActiveBalloonKind lastBalloonKind_ = ActiveBalloonKind::None;
     bool pairingNotifyPromptShown_ = false;
+    bool btPowerSavingPromptShown_ = false;
+    std::wstring btPowerSavingInstanceId_;
 
     std::mutex statusMutex_;
     BleStatusSnapshot currentStatus_{};

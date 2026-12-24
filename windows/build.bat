@@ -43,7 +43,7 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\main.cpp" ^
     "%OBJ_DIR%\app_icon.res" ^
     /Fe:"%BUILD_DIR%\SeamlessWindows.exe" ^
-    /link /SUBSYSTEM:WINDOWS WindowsApp.lib User32.lib Shell32.lib Gdi32.lib Advapi32.lib Ole32.lib
+    /link /SUBSYSTEM:WINDOWS WindowsApp.lib User32.lib Shell32.lib Gdi32.lib Advapi32.lib Ole32.lib Setupapi.lib
 
 if errorlevel 1 (
     echo [ERROR] SeamlessWindows.exe build failed
@@ -62,7 +62,7 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\test\\" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%tests\unit_tests.cpp" ^
     /Fe:"%BUILD_DIR%\SeamlessTests.exe" ^
-    /link /SUBSYSTEM:CONSOLE User32.lib Shell32.lib Advapi32.lib Ole32.lib
+    /link /SUBSYSTEM:CONSOLE User32.lib Shell32.lib Advapi32.lib Ole32.lib Setupapi.lib
 
 if errorlevel 1 (
     echo [ERROR] SeamlessTests.exe build failed
