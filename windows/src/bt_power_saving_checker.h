@@ -111,18 +111,30 @@ inline std::optional<std::wstring> FindBluetoothPowerSavingEnabledInstanceId() {
 }
 
 // 打开对应 USB 蓝牙适配器的设备属性窗口（用户可切至「电源管理」取消勾选节能）；失败时回退到设备管理器。
-inline bool OpenBluetoothPowerSavingSettings(HWND hwnd, const std::wstring& deviceInstanceId) {
+inline bool OpenBluetoothPowerSavingSettings(
+    HWND hwnd,
+    const std::wstring& deviceInstanceId,
+    HANDLE* outProcessHandle = nullptr) {
+    if (outProcessHandle) {
+        *outProcessHandle = nullptr;
+    }
     if (!deviceInstanceId.empty()) {
         const std::wstring params =
             L"devmgr.dll,DeviceProperties_RunDLL /DeviceID \"" + deviceInstanceId + L"\"";
-        const HINSTANCE result = ShellExecuteW(
-            hwnd,
-            L"open",
-            L"rundll32.exe",
-            params.c_str(),
-            nullptr,
-            SW_SHOWNORMAL);
-        if (reinterpret_cast<intptr_t>(result) > 32) {
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"open";
+        sei.lpFile = L"rundll32.exe";
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) {
+            if (outProcessHandle) {
+                *outProcessHandle = sei.hProcess;
+            } else if (sei.hProcess) {
+                CloseHandle(sei.hProcess);
+            }
             return true;
         }
     }

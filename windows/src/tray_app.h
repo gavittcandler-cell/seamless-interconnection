@@ -16,7 +16,9 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 
 namespace seamless {
 
@@ -53,8 +55,10 @@ private:
         const std::wstring& body,
         DWORD infoFlags = NIIF_INFO | NIIF_NOSOUND);
     void ShowContextMenu();
-    void CheckBluetoothPairingNotification(bool allowBalloon);
-    void CheckBluetoothPowerSaving(bool allowBalloon);
+    void RequestEnvironmentCheckAsync(bool allowBalloon);
+    void WaitProcessAndRefreshEnvAsync(HANDLE processHandle);
+    void PromptAndOpenPairingSettings();
+    void PromptAndOpenBtPowerSettings();
 
     void OnCommand(UINT cmdId);
     void OnPowerBroadcast(WPARAM powerEvent);
@@ -87,9 +91,14 @@ private:
     HICON iconGray_ = nullptr;
     bool trayAdded_ = false;
     ActiveBalloonKind lastBalloonKind_ = ActiveBalloonKind::None;
+    bool pairingNotifyEnabled_ = true;
     bool pairingNotifyPromptShown_ = false;
     bool btPowerSavingPromptShown_ = false;
     std::wstring btPowerSavingInstanceId_;
+
+    std::atomic<bool> envCheckRunning_{false};
+    std::thread envCheckThread_;
+    std::thread settingsWaitThread_;
 
     std::mutex statusMutex_;
     BleStatusSnapshot currentStatus_{};

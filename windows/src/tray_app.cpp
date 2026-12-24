@@ -20,8 +20,11 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_STATUS_UPDATE = WM_APP + 2;
 constexpr UINT WM_APP_CLIPBOARD_WRITE = WM_APP + 3;
+constexpr UINT WM_APP_ENV_CHECK_DONE = WM_APP + 4;
+constexpr UINT WM_APP_REFRESH_ENV_REQUEST = WM_APP + 5;
 
 constexpr UINT_PTR kTimerWakeDebounce = 1001;
+constexpr const wchar_t* kAppVersionText = L"v1.0";
 
 // 托盘右键菜单命令 ID
 constexpr UINT IDM_STATUS = 2001;
@@ -33,6 +36,22 @@ constexpr UINT IDM_OPEN_LOG = 2006;
 constexpr UINT IDM_EXIT = 2007;
 constexpr UINT IDM_OPEN_PAIRING_SETTINGS = 2008;
 constexpr UINT IDM_OPEN_BT_POWER_SETTINGS = 2009;
+constexpr UINT IDM_INFO = 2010;
+
+struct EnvCheckPayload {
+    bool pairingNotifyEnabled = true;
+    std::optional<std::wstring> btPowerSavingInstanceId;
+    bool allowBalloon = false;
+};
+
+std::wstring GetLocalComputerNameText() {
+    wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD len = ARRAYSIZE(buf);
+    if (GetComputerNameW(buf, &len) && len > 0) {
+        return std::wstring(buf, len);
+    }
+    return L"Windows PC";
+}
 
 struct ClipboardDispatchPayload {
     std::wstring text;
@@ -232,8 +251,7 @@ int TrayApp::Run() {
     }
 
     AddTrayIcon();
-    CheckBluetoothPairingNotification(/*allowBalloon=*/true);
-    CheckBluetoothPowerSaving(/*allowBalloon=*/true);
+    RequestEnvironmentCheckAsync(/*allowBalloon=*/true);
 
     BleServerCallbacks callbacks;
     callbacks.onTextWritten = [this](const std::vector<uint8_t>& rawUtf8) {
@@ -252,6 +270,12 @@ int TrayApp::Run() {
     }
 
     shuttingDown_.store(true);
+    if (settingsWaitThread_.joinable()) {
+        settingsWaitThread_.join();
+    }
+    if (envCheckThread_.joinable()) {
+        envCheckThread_.join();
+    }
     if (bleServer_) {
         bleServer_->Stop();
         bleServer_.reset();
@@ -288,24 +312,18 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_APP_TRAY: {
             const UINT trayEvent = LOWORD(lParam);
-            if (trayEvent == WM_RBUTTONUP || trayEvent == WM_CONTEXTMENU) {
+            if (trayEvent == WM_LBUTTONDBLCLK || trayEvent == WM_RBUTTONUP || trayEvent == WM_CONTEXTMENU) {
                 ShowContextMenu();
             } else if (trayEvent == NIN_BALLOONUSERCLICK) {
-                if (lastBalloonKind_ == ActiveBalloonKind::PairingNotifyDisabled) {
-                    lastBalloonKind_ = ActiveBalloonKind::None;
-                    logger_.Info("[配对通知引导] 用户点击托盘通知，打开系统蓝牙设置 (bthprops.cpl)");
-                    if (!OpenBluetoothPairingSettings(hwnd_)) {
-                        logger_.Warn("[配对通知引导] 打开 bthprops.cpl 失败");
-                    }
-                } else if (lastBalloonKind_ == ActiveBalloonKind::BluetoothPowerSavingEnabled) {
-                    lastBalloonKind_ = ActiveBalloonKind::None;
-                    logger_.Info("[蓝牙节能引导] 用户点击托盘通知，打开蓝牙适配器属性窗口");
-                    if (!OpenBluetoothPowerSavingSettings(hwnd_, btPowerSavingInstanceId_)) {
-                        logger_.Warn("[蓝牙节能引导] 打开蓝牙适配器属性窗口失败");
-                    }
-                }
-            } else if (trayEvent == NIN_BALLOONTIMEOUT || trayEvent == NIN_BALLOONHIDE) {
+                const ActiveBalloonKind clickedKind = lastBalloonKind_;
                 lastBalloonKind_ = ActiveBalloonKind::None;
+                if (clickedKind == ActiveBalloonKind::PairingNotifyDisabled) {
+                    logger_.Info("[配对通知引导] 用户点击托盘通知，弹出操作指引");
+                    PromptAndOpenPairingSettings();
+                } else if (clickedKind == ActiveBalloonKind::BluetoothPowerSavingEnabled) {
+                    logger_.Info("[蓝牙节能引导] 用户点击托盘通知，弹出操作指引");
+                    PromptAndOpenBtPowerSettings();
+                }
             }
             return 0;
         }
@@ -318,11 +336,66 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 snap = currentStatus_;
             }
             if (snap.kind == BleStatusKind::Advertising) {
-                CheckBluetoothPairingNotification(/*allowBalloon=*/true);
-                CheckBluetoothPowerSaving(/*allowBalloon=*/true);
+                RequestEnvironmentCheckAsync(/*allowBalloon=*/true);
             }
             return 0;
         }
+
+        case WM_APP_ENV_CHECK_DONE: {
+            std::unique_ptr<EnvCheckPayload> payload(reinterpret_cast<EnvCheckPayload*>(lParam));
+            if (!payload) return 0;
+
+            pairingNotifyEnabled_ = payload->pairingNotifyEnabled;
+            if (pairingNotifyEnabled_) {
+                if (pairingNotifyPromptShown_) {
+                    logger_.Info("[配对通知检测] 检测到系统蓝牙配对通知已重新开启");
+                    pairingNotifyPromptShown_ = false;
+                }
+            } else if (!pairingNotifyPromptShown_) {
+                logger_.Warn(
+                    "[配对通知检测] 检测到 HKCU\\Software\\Microsoft\\BluetoothAuthenticationAgent\\AcceptIncomingRequests=0，"
+                    "新手机首次配对将无弹窗提示");
+            }
+
+            if (payload->btPowerSavingInstanceId.has_value()) {
+                btPowerSavingInstanceId_ = *payload->btPowerSavingInstanceId;
+                if (!btPowerSavingPromptShown_) {
+                    logger_.Warn(
+                        "[蓝牙节能检测] 检测到 USB 蓝牙适配器开启了 IdleInWorkingState，"
+                        "空闲时可能触发假广播态: " + WideToUtf8(btPowerSavingInstanceId_));
+                }
+            } else {
+                if (btPowerSavingPromptShown_) {
+                    logger_.Info("[蓝牙节能检测] 检测到 USB 蓝牙适配器节能断电已关闭或不适用");
+                    btPowerSavingPromptShown_ = false;
+                }
+                btPowerSavingInstanceId_.clear();
+            }
+
+            // 两个异常同时存在时优先提示一条，避免连续覆盖气泡点击状态；托盘菜单会同时展示两项入口。
+            if (payload->allowBalloon) {
+                if (!pairingNotifyEnabled_ && !pairingNotifyPromptShown_) {
+                    pairingNotifyPromptShown_ = true;
+                    lastBalloonKind_ = ActiveBalloonKind::PairingNotifyDisabled;
+                    ShowTrayNotification(
+                        L"系统已关闭蓝牙配对通知",
+                        L"新手机将无法配对。点击此通知查看设置指引并开启「当新的蓝牙设备要连接时通知我」。",
+                        NIIF_WARNING | NIIF_NOSOUND);
+                } else if (!btPowerSavingInstanceId_.empty() && !btPowerSavingPromptShown_) {
+                    btPowerSavingPromptShown_ = true;
+                    lastBalloonKind_ = ActiveBalloonKind::BluetoothPowerSavingEnabled;
+                    ShowTrayNotification(
+                        L"蓝牙适配器已开启节能断电",
+                        L"空闲时可能导致假广播。点击此通知查看设置指引并关闭「允许计算机关闭此设备以节约电源」。",
+                        NIIF_WARNING | NIIF_NOSOUND);
+                }
+            }
+            return 0;
+        }
+
+        case WM_APP_REFRESH_ENV_REQUEST:
+            RequestEnvironmentCheckAsync(/*allowBalloon=*/false);
+            return 0;
 
         case WM_APP_CLIPBOARD_WRITE: {
             auto* payload = reinterpret_cast<ClipboardDispatchPayload*>(lParam);
@@ -371,8 +444,11 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DEVICECHANGE:
-            if (wParam == DBT_DEVNODES_CHANGED && bleServer_) {
-                bleServer_->NotifyDeviceChange();
+            if (wParam == DBT_DEVNODES_CHANGED) {
+                if (bleServer_) {
+                    bleServer_->NotifyDeviceChange();
+                }
+                RequestEnvironmentCheckAsync(/*allowBalloon=*/true);
             }
             return TRUE;
 
@@ -502,55 +578,102 @@ void TrayApp::ShowTrayNotification(
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayApp::CheckBluetoothPairingNotification(bool allowBalloon) {
-    const bool enabled = IsBluetoothPairingNotificationEnabled();
-    if (enabled) {
-        if (pairingNotifyPromptShown_) {
-            logger_.Info("[配对通知检测] 检测到系统蓝牙配对通知已重新开启");
-            pairingNotifyPromptShown_ = false;
-        }
+void TrayApp::RequestEnvironmentCheckAsync(bool allowBalloon) {
+    if (shuttingDown_.load() || !hwnd_) {
         return;
     }
+    bool expected = false;
+    if (!envCheckRunning_.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    if (envCheckThread_.joinable()) {
+        envCheckThread_.join();
+    }
 
-    if (!pairingNotifyPromptShown_) {
-        logger_.Warn(
-            "[配对通知检测] 检测到 HKCU\\Software\\Microsoft\\BluetoothAuthenticationAgent\\AcceptIncomingRequests=0，"
-            "新手机首次配对将无弹窗提示");
-    }
-    if (allowBalloon && !pairingNotifyPromptShown_) {
-        pairingNotifyPromptShown_ = true;
-        lastBalloonKind_ = ActiveBalloonKind::PairingNotifyDisabled;
-        ShowTrayNotification(
-            L"系统已关闭蓝牙配对通知",
-            L"新手机将无法配对。点击此通知打开蓝牙设置，勾选「当新的蓝牙设备要连接时通知我」。",
-            NIIF_WARNING | NIIF_NOSOUND);
-    }
+    HWND targetHwnd = hwnd_;
+    envCheckThread_ = std::thread([this, targetHwnd, allowBalloon]() {
+        auto payload = std::make_unique<EnvCheckPayload>();
+        payload->pairingNotifyEnabled = IsBluetoothPairingNotificationEnabled();
+        payload->btPowerSavingInstanceId = FindBluetoothPowerSavingEnabledInstanceId();
+        payload->allowBalloon = allowBalloon;
+
+        if (!shuttingDown_.load() && targetHwnd) {
+            if (PostMessageW(targetHwnd, WM_APP_ENV_CHECK_DONE, 0, reinterpret_cast<LPARAM>(payload.get()))) {
+                payload.release();
+            }
+        }
+        envCheckRunning_.store(false);
+    });
 }
 
-void TrayApp::CheckBluetoothPowerSaving(bool allowBalloon) {
-    const auto instanceId = FindBluetoothPowerSavingEnabledInstanceId();
-    if (!instanceId.has_value()) {
-        if (btPowerSavingPromptShown_) {
-            logger_.Info("[蓝牙节能检测] 检测到 USB 蓝牙适配器节能断电已关闭或不适用");
-            btPowerSavingPromptShown_ = false;
-        }
-        btPowerSavingInstanceId_.clear();
+void TrayApp::WaitProcessAndRefreshEnvAsync(HANDLE processHandle) {
+    if (!processHandle) {
         return;
     }
-
-    btPowerSavingInstanceId_ = *instanceId;
-    if (!btPowerSavingPromptShown_) {
-        logger_.Warn(
-            "[蓝牙节能检测] 检测到 USB 蓝牙适配器开启了 IdleInWorkingState，"
-            "空闲时可能触发假广播态: " + WideToUtf8(btPowerSavingInstanceId_));
+    if (settingsWaitThread_.joinable()) {
+        settingsWaitThread_.join();
     }
-    if (allowBalloon && !btPowerSavingPromptShown_) {
-        btPowerSavingPromptShown_ = true;
-        lastBalloonKind_ = ActiveBalloonKind::BluetoothPowerSavingEnabled;
+    HWND targetHwnd = hwnd_;
+    settingsWaitThread_ = std::thread([this, targetHwnd, processHandle]() {
+        while (!shuttingDown_.load() && WaitForSingleObject(processHandle, 200) == WAIT_TIMEOUT) {
+        }
+        CloseHandle(processHandle);
+        if (!shuttingDown_.load() && targetHwnd) {
+            PostMessageW(targetHwnd, WM_APP_REFRESH_ENV_REQUEST, 0, 0);
+        }
+    });
+}
+
+void TrayApp::PromptAndOpenPairingSettings() {
+    const int choice = MessageBoxW(
+        hwnd_,
+        L"即将打开系统「蓝牙设置」窗口，请按以下步骤操作：\n\n"
+        L"1. 在「选项」标签页找到「连接」区域；\n"
+        L"2. 勾选「当新的蓝牙设备要连接时通知我」；\n"
+        L"3. 点击「确定」保存设置。\n\n"
+        L"是否立即前往设置？",
+        L"开启系统蓝牙配对通知",
+        MB_OKCANCEL | MB_ICONINFORMATION);
+    if (choice != IDOK) {
+        return;
+    }
+    if (!OpenBluetoothPairingSettings(hwnd_)) {
+        logger_.Warn("[配对通知引导] 打开 bthprops.cpl 失败");
         ShowTrayNotification(
-            L"蓝牙适配器已开启节能断电",
-            L"空闲时可能导致假广播。点击此通知打开设备属性，在「电源管理」中取消勾选「允许计算机关闭此设备以节约电源」。",
+            L"无法打开蓝牙设置",
+            L"请手动在 Windows 控制面板或设置中打开「蓝牙设置」并勾选配对通知。",
             NIIF_WARNING | NIIF_NOSOUND);
+    }
+    RequestEnvironmentCheckAsync(/*allowBalloon=*/false);
+}
+
+void TrayApp::PromptAndOpenBtPowerSettings() {
+    const int choice = MessageBoxW(
+        hwnd_,
+        L"即将打开蓝牙适配器属性窗口，请按以下步骤操作：\n\n"
+        L"1. 切换到「电源管理」标签页；\n"
+        L"2. 取消勾选「允许计算机关闭此设备以节约电源」；\n"
+        L"3. 点击「确定」保存设置。\n\n"
+        L"提示：若未看到「电源管理」标签页，说明当前账户权限不足，请以管理员身份打开「设备管理器」修改。\n\n"
+        L"是否立即前往设置？",
+        L"关闭蓝牙适配器节能断电",
+        MB_OKCANCEL | MB_ICONINFORMATION);
+    if (choice != IDOK) {
+        return;
+    }
+    HANDLE procHandle = nullptr;
+    if (!OpenBluetoothPowerSavingSettings(hwnd_, btPowerSavingInstanceId_, &procHandle)) {
+        logger_.Warn("[蓝牙节能引导] 打开蓝牙适配器属性窗口失败");
+        ShowTrayNotification(
+            L"无法打开设备属性窗口",
+            L"请手动打开「设备管理器」，在蓝牙适配器属性的「电源管理」中取消勾选节能。",
+            NIIF_WARNING | NIIF_NOSOUND);
+        return;
+    }
+    if (procHandle) {
+        WaitProcessAndRefreshEnvAsync(procHandle);
+    } else {
+        RequestEnvironmentCheckAsync(/*allowBalloon=*/false);
     }
 }
 
@@ -564,17 +687,16 @@ void TrayApp::ShowContextMenu() {
         snap = currentStatus_;
     }
     const bool autostartOn = autostartManager_.IsEnabled();
-    const bool pairingNotifyEnabled = IsBluetoothPairingNotificationEnabled();
-    const auto btPowerSavingInstanceId = FindBluetoothPowerSavingEnabledInstanceId();
-    btPowerSavingInstanceId_ = btPowerSavingInstanceId.value_or(L"");
+    // HKCU 单键值查询耗时极短，直接读取可确保从 bthprops.cpl 返回后首次右键即同步。
+    pairingNotifyEnabled_ = IsBluetoothPairingNotificationEnabled();
 
-    const std::wstring statusLabel = L"状态：" + snap.displayText;
+    const std::wstring statusLabel = BuildNotificationPreview(snap.displayText, 32);
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, statusLabel.c_str());
-    if (!pairingNotifyEnabled) {
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_PAIRING_SETTINGS, L"开启蓝牙配对通知（未开启）");
+    if (!pairingNotifyEnabled_) {
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_PAIRING_SETTINGS, L"蓝牙配对通知未开启（前往开启...）");
     }
-    if (btPowerSavingInstanceId.has_value()) {
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_BT_POWER_SETTINGS, L"关闭蓝牙节能断电（未关闭）");
+    if (!btPowerSavingInstanceId_.empty()) {
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_BT_POWER_SETTINGS, L"蓝牙节能断电已开启（前往关闭...）");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
@@ -588,9 +710,31 @@ void TrayApp::ShowContextMenu() {
         IDM_TOGGLE_AUTOSTART,
         L"开机自启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_RESTART_BLE, L"重启 BLE 服务");
-    AppendMenuW(menu, MF_STRING, IDM_RESET_BLUETOOTH, L"重置电脑蓝牙");
+
+    const bool canRestartBle =
+        snap.kind != BleStatusKind::NoAdapter &&
+        snap.kind != BleStatusKind::BluetoothOff &&
+        snap.kind != BleStatusKind::ResettingRadio &&
+        snap.kind != BleStatusKind::Rebuilding;
+    const bool canResetBt =
+        snap.kind != BleStatusKind::NoAdapter &&
+        snap.kind != BleStatusKind::ResettingRadio &&
+        snap.kind != BleStatusKind::Rebuilding;
+
+    AppendMenuW(
+        menu,
+        MF_STRING | (canRestartBle ? MF_ENABLED : MF_GRAYED),
+        IDM_RESTART_BLE,
+        L"重启蓝牙接收服务");
+    AppendMenuW(
+        menu,
+        MF_STRING | (canResetBt ? MF_ENABLED : MF_GRAYED),
+        IDM_RESET_BLUETOOTH,
+        L"重置电脑蓝牙...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, L"打开日志");
+    const std::wstring infoLabel = L"本机：" + GetLocalComputerNameText() + L"  " + kAppVersionText;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_INFO, infoLabel.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
@@ -606,6 +750,9 @@ void TrayApp::ShowContextMenu() {
         nullptr);
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     DestroyMenu(menu);
+
+    // 菜单关闭后在后台刷新一次环境缓存，确保状态变更能在下次打开菜单时及时反映。
+    RequestEnvironmentCheckAsync(/*allowBalloon=*/false);
 }
 
 void TrayApp::OnCommand(UINT cmdId) {
@@ -617,6 +764,12 @@ void TrayApp::OnCommand(UINT cmdId) {
                 std::string("[托盘菜单] 切换通知开关 -> ") +
                 (config_.notifyOnClipboard ? "开启" : "关闭") +
                 (saved ? " (已保存)" : " (保存失败)"));
+            if (!saved) {
+                ShowTrayNotification(
+                    L"保存设置失败",
+                    L"无法写入配置文件，本次修改在重启后可能失效。",
+                    NIIF_WARNING | NIIF_NOSOUND);
+            }
             break;
         }
         case IDM_TOGGLE_AUTOSTART: {
@@ -627,21 +780,39 @@ void TrayApp::OnCommand(UINT cmdId) {
                 std::string("[托盘菜单] 切换开机自启动 -> ") +
                 (target ? "开启" : "关闭") +
                 (ok ? " (成功)" : " (失败)"));
+            if (!ok) {
+                ShowTrayNotification(
+                    L"设置开机自启动失败",
+                    L"写入注册表自启动项被拒绝，请检查系统权限或安全软件拦截。",
+                    NIIF_WARNING | NIIF_NOSOUND);
+            }
             break;
         }
         case IDM_RESTART_BLE:
-            logger_.Info("[托盘菜单] 用户点击「重启 BLE 服务」");
+            logger_.Info("[托盘菜单] 用户点击「重启蓝牙接收服务」");
             if (bleServer_) {
                 bleServer_->RequestRestartService("托盘手动重启 BLE 服务");
             }
             break;
 
-        case IDM_RESET_BLUETOOTH:
-            logger_.Info("[托盘菜单] 用户点击「重置电脑蓝牙」");
-            if (bleServer_) {
-                bleServer_->RequestResetBluetoothRadio();
+        case IDM_RESET_BLUETOOTH: {
+            logger_.Info("[托盘菜单] 用户点击「重置电脑蓝牙...」，弹出二次确认");
+            const int confirm = MessageBoxW(
+                hwnd_,
+                L"重置电脑蓝牙将暂时关闭系统蓝牙开关约 2 秒后再重新开启。\n\n"
+                L"这会断开当前电脑上所有已连接的蓝牙设备（如蓝牙鼠标、键盘、耳机等），是否继续？",
+                L"确认重置电脑蓝牙",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (confirm == IDYES) {
+                logger_.Info("[托盘菜单] 用户确认「重置电脑蓝牙」");
+                if (bleServer_) {
+                    bleServer_->RequestResetBluetoothRadio();
+                }
+            } else {
+                logger_.Info("[托盘菜单] 用户取消「重置电脑蓝牙」");
             }
             break;
+        }
 
         case IDM_OPEN_LOG: {
             logger_.Info("[托盘菜单] 用户点击「打开日志」");
@@ -650,17 +821,13 @@ void TrayApp::OnCommand(UINT cmdId) {
             break;
         }
         case IDM_OPEN_PAIRING_SETTINGS:
-            logger_.Info("[托盘菜单] 用户点击「开启蓝牙配对通知（未开启）」，打开 bthprops.cpl");
-            if (!OpenBluetoothPairingSettings(hwnd_)) {
-                logger_.Warn("[托盘菜单] 打开 bthprops.cpl 失败");
-            }
+            logger_.Info("[托盘菜单] 用户点击「蓝牙配对通知未开启（前往开启...）」");
+            PromptAndOpenPairingSettings();
             break;
 
         case IDM_OPEN_BT_POWER_SETTINGS:
-            logger_.Info("[托盘菜单] 用户点击「关闭蓝牙节能断电（未关闭）」，打开蓝牙适配器属性窗口");
-            if (!OpenBluetoothPowerSavingSettings(hwnd_, btPowerSavingInstanceId_)) {
-                logger_.Warn("[托盘菜单] 打开蓝牙适配器属性窗口失败");
-            }
+            logger_.Info("[托盘菜单] 用户点击「蓝牙节能断电已开启（前往关闭...）」");
+            PromptAndOpenBtPowerSettings();
             break;
 
         case IDM_EXIT:
