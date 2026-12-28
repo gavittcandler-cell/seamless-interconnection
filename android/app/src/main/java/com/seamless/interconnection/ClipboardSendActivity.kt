@@ -1,5 +1,8 @@
 package com.seamless.interconnection
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -46,7 +49,14 @@ class ClipboardSendActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        (application as SeamlessApp).recordLog("[磁贴投送] 透明 Activity 已启动，等待获取窗口焦点...")
+        val app = application as SeamlessApp
+        if (intent?.action == Intent.ACTION_SEND) {
+            handled = true
+            app.recordLog("[系统分享投送] 收到外部文件/图片/文本分享，自动选择传输通道...")
+            performSharedIntentSend(intent)
+            return
+        }
+        app.recordLog("[磁贴投送] 透明 Activity 已启动，等待获取窗口焦点...")
         handler.postDelayed(focusTimeout, 2000L)
     }
 
@@ -72,35 +82,73 @@ class ClipboardSendActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun performSharedIntentSend(shareIntent: Intent) {
+        val app = application as SeamlessApp
+        val sharedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            shareIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            shareIntent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        val payload = if (sharedUri != null) {
+            ClipboardHelper.readFromUri(this, sharedUri, shareIntent.type)
+        } else {
+            val sharedText = shareIntent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() }
+            sharedText?.let { t ->
+                ClipboardPayload(
+                    kind = P2pProtocol.ContentKind.TEXT,
+                    mimeType = "text/plain; charset=utf-8",
+                    fileName = "shared.txt",
+                    bytes = t.toByteArray(Charsets.UTF_8),
+                    previewText = if (t.length > 24) t.take(24) + "…" else t,
+                )
+            }
+        }
+        if (payload == null) {
+            Toast.makeText(this, "分享内容无效或格式校验未通过", Toast.LENGTH_SHORT).show()
+            finishSilently()
+            return
+        }
+        dispatchPayload(app, payload)
+    }
+
     private fun performClipboardSend() {
         val app = application as SeamlessApp
-        val text = ClipboardHelper.readLatestText(this)
-        if (text == null) {
+        val payload = ClipboardHelper.readLatestContent(this)
+        if (payload == null) {
             app.recordLog("[磁贴投送] 剪贴板为空或读取受限（primaryClip=null）")
             Log.w(TAG, "Clipboard is empty or null")
             Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
             finishSilently()
             return
         }
+        dispatchPayload(app, payload)
+    }
 
-        val preview = if (text.length > 24) text.take(24) + "…" else text
-        val byteLen = text.toByteArray(Charsets.UTF_8).size
-        app.recordLog("[磁贴投送] 已读取剪贴板 ($byteLen B): $preview")
-        Log.i(TAG, "Read clipboard ($byteLen B): $preview")
+    private fun dispatchPayload(app: SeamlessApp, payload: ClipboardPayload) {
+        val byteLen = payload.bytes.size
+        app.recordLog("[磁贴投送] 已读取内容 (${payload.kind}, $byteLen B): ${payload.previewText}")
+        Log.i(TAG, "Read payload (${payload.kind}, $byteLen B): ${payload.previewText}")
 
+        val isP2p = ContentFormatValidator.selectChannel(payload.kind, byteLen) ==
+            ContentFormatValidator.TransferChannel.P2P
         val needConnectFirst = !app.bleManager.isChannelReady()
         val notificationsEnabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
-        if (notificationsEnabled) {
-            // 默认最优路径：有通知权限，立即关闭透明窗口（零触摸遮挡），由 SeamlessApp 异步弹 Toast
+        if (notificationsEnabled || isP2p) {
+            // 默认最优路径：立即关闭透明窗口（零触摸遮挡），由 SeamlessApp 在传输完成后异步弹 Toast
             app.setPendingSendResultCallback(null)
-            val accepted = app.bleManager.sendTextOrConnectAndSend(text)
+            val accepted = app.sendPayloadAutoChannel(payload)
             if (!accepted) {
                 val msg = if (!app.bleManager.isBluetoothEnabled()) {
                     "蓝牙未开启，无法投送"
+                } else if (!app.bleManager.isChannelReady() && isP2p) {
+                    "请先连接电脑蓝牙后再投送图片/文件"
                 } else {
                     "未配对电脑，请先在主界面配对"
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } else if (isP2p) {
+                Toast.makeText(this, "正在通过高速通道投送: ${payload.previewText}", Toast.LENGTH_SHORT).show()
             }
             finishSilently()
         } else {
@@ -119,7 +167,7 @@ class ClipboardSendActivity : AppCompatActivity() {
             }
             handler.postDelayed(resultTimeout, timeoutMs)
 
-            val accepted = app.bleManager.sendTextOrConnectAndSend(text)
+            val accepted = app.sendPayloadAutoChannel(payload)
             if (!accepted) {
                 waitingForFallbackResult = false
                 handler.removeCallbacks(resultTimeout)

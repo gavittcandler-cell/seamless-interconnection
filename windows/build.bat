@@ -44,13 +44,17 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\hotkey_util.cpp" ^
     "%SCRIPT_DIR%src\hotkey_dialog.cpp" ^
     "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
+    "%SCRIPT_DIR%src\p2p_protocol.cpp" ^
+    "%SCRIPT_DIR%src\content_validator.cpp" ^
+    "%SCRIPT_DIR%src\media_clipboard.cpp" ^
+    "%SCRIPT_DIR%src\p2p_server.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%src\ble_gatt_server.cpp" ^
     "%SCRIPT_DIR%src\tray_app.cpp" ^
     "%SCRIPT_DIR%src\main.cpp" ^
     "%OBJ_DIR%\app_icon.res" ^
     /Fe:"%BUILD_DIR%\SeamlessWindows.exe" ^
-    /link /SUBSYSTEM:WINDOWS WindowsApp.lib User32.lib Shell32.lib Gdi32.lib Advapi32.lib Ole32.lib Setupapi.lib
+    /link /SUBSYSTEM:WINDOWS WindowsApp.lib User32.lib Shell32.lib Gdi32.lib Advapi32.lib Ole32.lib Setupapi.lib Ws2_32.lib Iphlpapi.lib Bcrypt.lib Windowscodecs.lib
 
 if errorlevel 1 (
     echo [ERROR] SeamlessWindows.exe build failed
@@ -68,10 +72,13 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\test\\" ^
     "%SCRIPT_DIR%src\clipboard_reader.cpp" ^
     "%SCRIPT_DIR%src\hotkey_util.cpp" ^
     "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
+    "%SCRIPT_DIR%src\p2p_protocol.cpp" ^
+    "%SCRIPT_DIR%src\content_validator.cpp" ^
+    "%SCRIPT_DIR%src\media_clipboard.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%tests\unit_tests.cpp" ^
     /Fe:"%BUILD_DIR%\SeamlessTests.exe" ^
-    /link /SUBSYSTEM:CONSOLE User32.lib Shell32.lib Advapi32.lib Ole32.lib Setupapi.lib
+    /link /SUBSYSTEM:CONSOLE User32.lib Shell32.lib Advapi32.lib Ole32.lib Setupapi.lib Bcrypt.lib Windowscodecs.lib
 
 if errorlevel 1 (
     echo [ERROR] SeamlessTests.exe build failed

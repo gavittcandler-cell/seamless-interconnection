@@ -50,6 +50,7 @@ interface BleClientListener {
         onMessageReceived(text, byteLength)
         return true
     }
+    fun onControlMessageReceived(msgType: Byte, payload: ByteArray) {}
     fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int)
     fun onPendingPairingChanged(pending: PendingPairingState?) {}
 }
@@ -1068,6 +1069,36 @@ class BleClientManager(
             connectGattInternal(matched, autoConnect = false)
         }
         return true
+    }
+
+    /**
+     * 通过既有 BLE GATT Write 通道发送扩展控制信令（如 P2P_REQUEST 0x10 / P2P_CLOSE 0x13）。
+     * 复用 pendingAckQueue 队列，不干扰正向文本投送回执。
+     */
+    fun sendControlMessage(msgType: Byte, payload: ByteArray): Boolean {
+        val g = gatt
+        val ch = textCharacteristic
+        if (g == null || ch == null || !isChannelReady()) {
+            log("[BLE 信令] 通道未就绪，无法发送控制信令 msgType=0x${"%02X".format(msgType)}")
+            return false
+        }
+        val maxFrame = FrameCodec.resolveMaxFrameBytes(currentMtu)
+        val frames = FrameCodec.encodeMessage(payload, allocateMsgId(), maxFrame, msgType)
+        if (frames.isEmpty()) {
+            log("[BLE 信令] 控制信令编码失败 msgType=0x${"%02X".format(msgType)}")
+            return false
+        }
+        if (isWriteInFlight()) {
+            for (frame in frames) {
+                pendingAckQueue.addLast(frame)
+            }
+            log("[BLE 信令] 当前有写入在途，控制信令已排队 (msgType=0x${"%02X".format(msgType)}, ${frames.size} 帧)")
+            return true
+        }
+        for (i in 1 until frames.size) {
+            pendingAckQueue.addLast(frames[i])
+        }
+        return dispatchAckFrame(g, ch, frames[0])
     }
 
     fun sendText(text: String, targetAddress: String? = null): Boolean {
@@ -2198,6 +2229,9 @@ class BleClientManager(
                     val text = result.payload.toString(Charsets.UTF_8)
                     val writeOk = listener.onClipboardTextReceived(result.msgId, text, result.payload.size)
                     sendReceiveAck(result.msgId, writeOk)
+                } else if ((result.msgType.toInt() and 0xFF) in 0x10..0x1F) {
+                    log("[BLE 信令] 收到电脑端控制消息 msgType=0x${"%02X".format(result.msgType)} (${result.payload.size} B)")
+                    listener.onControlMessageReceived(result.msgType, result.payload)
                 } else {
                     log("[反向重组] 忽略未知消息类型 msgType=${result.msgType}")
                 }

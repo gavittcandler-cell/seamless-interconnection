@@ -1,8 +1,10 @@
 #include "tray_app.h"
 #include "bt_power_saving_checker.h"
+#include "content_validator.h"
 #include "frame_reassembler.h"
 #include "hotkey_dialog.h"
 #include "hotkey_util.h"
+#include "media_clipboard.h"
 #include "pairing_notify_checker.h"
 #include "utf8_util.h"
 
@@ -26,6 +28,9 @@ constexpr UINT WM_APP_CLIPBOARD_WRITE = WM_APP + 3;
 constexpr UINT WM_APP_ENV_CHECK_DONE = WM_APP + 4;
 constexpr UINT WM_APP_REFRESH_ENV_REQUEST = WM_APP + 5;
 constexpr UINT WM_APP_SEND_TEXT_DONE = WM_APP + 6;
+constexpr UINT WM_APP_P2P_IMAGE_CLIPBOARD = WM_APP + 7;
+constexpr UINT WM_APP_P2P_SEND_DONE = WM_APP + 8;
+constexpr UINT WM_APP_P2P_FILE_NOTIFY = WM_APP + 9;
 
 constexpr int kHotkeySendClipboardId = 1;
 
@@ -64,6 +69,19 @@ struct ClipboardDispatchPayload {
     std::wstring text;
     size_t rawBytes = 0;
     bool success = false;
+};
+
+struct ImageClipboardDispatchPayload {
+    const std::vector<uint8_t>* bytes = nullptr;
+    std::string mimeType;
+    std::string fileName;
+    bool success = false;
+    std::string error;
+};
+
+struct FileNotifyPayload {
+    std::wstring title;
+    std::wstring body;
 };
 
 // 基于嵌入资源中的 A2 应用图标生成 32x32 托盘图标，并在右下角叠加带白边的状态圆点。
@@ -280,9 +298,26 @@ int TrayApp::Run() {
     }
     RequestEnvironmentCheckAsync(/*allowBalloon=*/true);
 
+    P2pServerCallbacks p2pCallbacks;
+    p2pCallbacks.onSendBleControl = [this](uint8_t msgType, std::vector<uint8_t> payload) {
+        if (bleServer_) {
+            bleServer_->RequestSendControlMessage(msgType, std::move(payload));
+        }
+    };
+    p2pCallbacks.onContentReceived = [this](const P2pIncomingContent& content) {
+        return HandleP2pContentReceived(content);
+    };
+    p2pCallbacks.onSendFinished = [this](const P2pSendOutcome& outcome) {
+        HandleP2pSendFinished(outcome);
+    };
+    p2pServer_ = std::make_unique<P2pServer>(logger_, std::move(p2pCallbacks));
+
     BleServerCallbacks callbacks;
     callbacks.onTextWritten = [this](const std::vector<uint8_t>& rawUtf8) {
         return HandleClipboardWriteFromBle(rawUtf8);
+    };
+    callbacks.onControlMessageReceived = [this](uint8_t msgType, const std::vector<uint8_t>& payload) {
+        HandleBleControlMessage(msgType, payload);
     };
     callbacks.onStatusChanged = [this](const BleStatusSnapshot& status) {
         HandleStatusUpdateFromBle(status);
@@ -305,6 +340,10 @@ int TrayApp::Run() {
     }
     if (envCheckThread_.joinable()) {
         envCheckThread_.join();
+    }
+    if (p2pServer_) {
+        p2pServer_->Stop();
+        p2pServer_.reset();
     }
     if (bleServer_) {
         bleServer_->Stop();
@@ -439,6 +478,51 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const std::wstring detail =
                     outcome->detail.empty() ? L"发送到手机失败，请稍后重试" : outcome->detail;
                 ShowTrayNotification(L"投送到手机失败", detail, NIIF_WARNING | NIIF_NOSOUND);
+            }
+            return 0;
+        }
+
+        case WM_APP_P2P_IMAGE_CLIPBOARD: {
+            auto* payload = reinterpret_cast<ImageClipboardDispatchPayload*>(lParam);
+            if (!payload || !payload->bytes) return 0;
+            payload->success = WriteImageBytesToClipboard(
+                hwnd_, *payload->bytes, payload->mimeType, payload->error);
+            if (payload->success && config_.notifyOnClipboard) {
+                const std::wstring body =
+                    Utf8ToWide(payload->fileName) + L" (" +
+                    std::to_wstring(payload->bytes->size() / 1024 + 1) + L" KB)，可直接 Ctrl+V 粘贴";
+                lastBalloonKind_ = ActiveBalloonKind::Clipboard;
+                ShowTrayNotification(L"已收到手机图片", body);
+            }
+            return 1;
+        }
+
+        case WM_APP_P2P_FILE_NOTIFY: {
+            std::unique_ptr<FileNotifyPayload> note(reinterpret_cast<FileNotifyPayload*>(lParam));
+            if (note && config_.notifyOnClipboard) {
+                lastBalloonKind_ = ActiveBalloonKind::Clipboard;
+                ShowTrayNotification(note->title, note->body);
+            }
+            return 0;
+        }
+
+        case WM_APP_P2P_SEND_DONE: {
+            std::unique_ptr<P2pSendOutcome> outcome(reinterpret_cast<P2pSendOutcome*>(lParam));
+            if (!outcome) return 0;
+            if (outcome->success) {
+                const std::wstring kindLabel =
+                    outcome->kind == TransferContentKind::Image ? L"图片已发送到手机剪贴板" :
+                    outcome->kind == TransferContentKind::Text ? L"长文本已发送到手机" :
+                    L"文件已发送到手机下载目录";
+                const std::wstring body =
+                    Utf8ToWide(outcome->fileName) + L" (" +
+                    std::to_wstring((outcome->rawBytes + 1023) / 1024) + L" KB)";
+                lastBalloonKind_ = ActiveBalloonKind::Clipboard;
+                ShowTrayNotification(kindLabel, body);
+            } else {
+                const std::wstring detail =
+                    outcome->detail.empty() ? L"P2P 投送到手机失败，请稍后重试" : outcome->detail;
+                ShowTrayNotification(L"P2P 投送失败", detail, NIIF_WARNING | NIIF_NOSOUND);
             }
             return 0;
         }
@@ -942,10 +1026,99 @@ bool TrayApp::HandleClipboardWriteFromBle(const std::vector<uint8_t>& rawUtf8) {
     return payload.success;
 }
 
+void TrayApp::HandleBleControlMessage(uint8_t msgType, const std::vector<uint8_t>& payload) {
+    if (!p2pServer_) return;
+    if (msgType == kMsgTypeP2pRequest) {
+        P2pRequestMessage req{};
+        if (DecodeP2pRequest(payload, req)) {
+            p2pServer_->HandleBleP2pRequest(req);
+        } else {
+            logger_.Warn("[BLE 信令] 解码 P2P_REQUEST 失败");
+        }
+    } else if (msgType == kMsgTypeP2pClose) {
+        P2pCloseMessage msg{};
+        if (DecodeP2pClose(payload, msg)) {
+            p2pServer_->HandleBleP2pClose(msg);
+        }
+    }
+}
+
+P2pReceiveResult TrayApp::HandleP2pContentReceived(const P2pIncomingContent& content) {
+    if (content.kind == TransferContentKind::Text) {
+        const bool ok = HandleClipboardWriteFromBle(content.bytes);
+        return ok ? P2pReceiveResult{TransferAckCode::Success, "clipboard"}
+                  : P2pReceiveResult{TransferAckCode::WriteFailed, "写入电脑剪贴板失败"};
+    }
+
+    if (content.kind == TransferContentKind::Image) {
+        if (shuttingDown_.load() || !hwnd_) {
+            return {TransferAckCode::WriteFailed, "进程正在退出"};
+        }
+        ImageClipboardDispatchPayload dispatch{};
+        dispatch.bytes = &content.bytes;
+        dispatch.mimeType = content.mimeType;
+        dispatch.fileName = content.fileName;
+        DWORD_PTR msgRes = 0;
+        const LRESULT sent = SendMessageTimeoutW(
+            hwnd_,
+            WM_APP_P2P_IMAGE_CLIPBOARD,
+            0,
+            reinterpret_cast<LPARAM>(&dispatch),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            5000,
+            &msgRes);
+        if (sent == 0 || !dispatch.success) {
+            logger_.Error("[P2P][手机 -> 电脑] 图片写入剪贴板失败: " + dispatch.error);
+            return {TransferAckCode::WriteFailed, dispatch.error.empty() ? "写入剪贴板失败" : dispatch.error};
+        }
+        logger_.Info(
+            "[P2P][手机 -> 电脑] 已将图片写入系统剪贴板 (" + content.fileName + ", " +
+            std::to_string(content.bytes.size()) + " B)");
+        return {TransferAckCode::Success, "clipboard"};
+    }
+
+    // 二进制文件（PDF、Word 等）默认落盘至当前用户下载目录
+    std::filesystem::path savedPath;
+    std::string err;
+    const auto downloadsDir = ResolveWindowsDownloadsDir();
+    if (!SaveBinaryFileToDirectory(downloadsDir, content.fileName, content.bytes, savedPath, err)) {
+        logger_.Error("[P2P][手机 -> 电脑] 文件落盘失败: " + err);
+        return {TransferAckCode::WriteFailed, err};
+    }
+
+    const std::string savedName = WideToUtf8(savedPath.filename().wstring());
+    logger_.Info(
+        "[P2P][手机 -> 电脑] 已保存文件到下载目录: " + WideToUtf8(savedPath.wstring()) +
+        " (" + std::to_string(content.bytes.size()) + " B)");
+    if (!shuttingDown_.load() && hwnd_) {
+        auto note = std::make_unique<FileNotifyPayload>();
+        note->title = L"已接收文件到下载目录";
+        note->body = savedPath.filename().wstring() + L" (" +
+                     std::to_wstring((content.bytes.size() + 1023) / 1024) + L" KB)";
+        if (PostMessageW(hwnd_, WM_APP_P2P_FILE_NOTIFY, 0, reinterpret_cast<LPARAM>(note.get()))) {
+            note.release();
+        }
+    }
+    return {TransferAckCode::Success, savedName};
+}
+
+void TrayApp::HandleP2pSendFinished(const P2pSendOutcome& outcome) {
+    if (shuttingDown_.load() || !hwnd_) {
+        return;
+    }
+    auto copy = std::make_unique<P2pSendOutcome>(outcome);
+    if (PostMessageW(hwnd_, WM_APP_P2P_SEND_DONE, 0, reinterpret_cast<LPARAM>(copy.get()))) {
+        copy.release();
+    }
+}
+
 void TrayApp::HandleStatusUpdateFromBle(const BleStatusSnapshot& status) {
     {
         std::lock_guard<std::mutex> lock(statusMutex_);
         currentStatus_ = status;
+    }
+    if (status.kind != BleStatusKind::Connected && p2pServer_) {
+        p2pServer_->NotifyBleDisconnected();
     }
     if (!shuttingDown_.load() && hwnd_) {
         PostMessageW(hwnd_, WM_APP_STATUS_UPDATE, 0, 0);
@@ -1049,38 +1222,46 @@ void TrayApp::TriggerSendClipboardToPhone() {
     if (shuttingDown_.load() || hotkeyDialogOpen_ || !bleServer_) {
         return;
     }
-    const auto readRes = clipboardReader_.ReadUnicodeText(hwnd_);
-    if (readRes.status == ClipboardReadStatus::EmptyOrNonText) {
-        logger_.Info("[电脑 -> 手机] 触发投送但剪贴板为空或非文本");
-        ShowTrayNotification(L"无法投送到手机", L"当前剪贴板无文本内容。", NIIF_WARNING | NIIF_NOSOUND);
-        return;
-    }
-    if (readRes.status == ClipboardReadStatus::LockFailed) {
-        logger_.Warn(
-            "[电脑 -> 手机] 读取剪贴板失败（重试 " + std::to_string(readRes.attemptsUsed) +
-            " 次, lastError=" + std::to_string(readRes.lastError) + "）");
-        ShowTrayNotification(L"无法投送到手机", L"剪贴板正被其他程序占用，请稍后重试。", NIIF_WARNING | NIIF_NOSOUND);
+
+    const auto readRes = ReadClipboardAnyContent(hwnd_);
+    if (readRes.status != MediaClipboardStatus::Ok) {
+        const std::wstring detail =
+            readRes.errorDetail.empty() ? L"当前剪贴板无支持投送的内容。" : readRes.errorDetail;
+        logger_.Info("[电脑 -> 手机] 触发投送但读取剪贴板未命中: " + WideToUtf8(detail));
+        ShowTrayNotification(L"无法投送到手机", detail, NIIF_WARNING | NIIF_NOSOUND);
         return;
     }
 
-    const std::string utf8 = WideToUtf8(readRes.text);
-    if (utf8.empty()) {
-        ShowTrayNotification(L"无法投送到手机", L"当前剪贴板无文本内容。", NIIF_WARNING | NIIF_NOSOUND);
+    const auto& item = readRes.payload;
+    const TransferChannel channel = SelectTransferChannel(item.kind, item.bytes.size());
+    if (channel == TransferChannel::Ble) {
+        logger_.Info(
+            "[通道自动切换] 命中 BLE 文本通道 (" + std::to_string(item.bytes.size()) + " B)");
+        bleServer_->RequestSendText(item.bytes, item.previewText);
         return;
     }
-    if (utf8.size() > kMaxMessageBytes) {
-        logger_.Warn(
-            "[电脑 -> 手机] 剪贴板文本超过 16 KB 上限 (" + std::to_string(utf8.size()) + " B)");
+
+    // 大文本 (>16 KB)、图片 (PNG 等) 或文件 (PDF/Word 等) 自动无感切换 P2P 通道
+    BleStatusSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        snap = currentStatus_;
+    }
+    if (snap.kind != BleStatusKind::Connected && (!p2pServer_ || !p2pServer_->IsPeerConnected())) {
         ShowTrayNotification(
             L"无法投送到手机",
-            L"剪贴板文本超过 16 KB 上限（当前 " + std::to_wstring(utf8.size()) + L" B），暂不支持蓝牙投送。",
+            L"当前未连接手机，请先保持蓝牙连接后再试。",
             NIIF_WARNING | NIIF_NOSOUND);
         return;
     }
 
-    std::vector<uint8_t> rawUtf8(utf8.begin(), utf8.end());
-    const std::wstring preview = BuildNotificationPreview(readRes.text, 40);
-    bleServer_->RequestSendText(std::move(rawUtf8), preview);
+    logger_.Info(
+        "[通道自动切换] 命中 P2P 高速通道: kind=" + std::to_string(static_cast<int>(item.kind)) +
+        ", mime=" + item.mimeType + ", file=" + item.fileName +
+        " (" + std::to_string(item.bytes.size()) + " B)");
+    if (p2pServer_) {
+        p2pServer_->SendContentToPeer(item.kind, item.mimeType, item.fileName, item.bytes);
+    }
 }
 
 }  // namespace seamless

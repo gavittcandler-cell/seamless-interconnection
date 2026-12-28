@@ -3,8 +3,11 @@
 #include "../src/clipboard_reader.h"
 #include "../src/clipboard_writer.h"
 #include "../src/config_store.h"
+#include "../src/content_validator.h"
 #include "../src/frame_reassembler.h"
 #include "../src/hotkey_util.h"
+#include "../src/media_clipboard.h"
+#include "../src/p2p_protocol.h"
 #include "../src/pairing_notify_checker.h"
 #include "../src/recovery_guard.h"
 #include "../src/rolling_logger.h"
@@ -680,6 +683,129 @@ void TestAckPayloadRoundTrip() {
     EXPECT_FALSE(seamless::ParseAckPayload({0x01, 0x02, 0x00, 0x00}, parsed));
 }
 
+// 16. M10 P2P BLE 控制信令与 TCP 握手编解码测试
+void TestP2pProtocolRoundTrip() {
+    seamless::P2pRequestMessage req{42, 0x01};
+    const auto reqBytes = seamless::EncodeP2pRequest(req);
+    seamless::P2pRequestMessage parsedReq{};
+    EXPECT_TRUE(seamless::DecodeP2pRequest(reqBytes, parsedReq));
+    EXPECT_EQ(parsedReq.requestId, static_cast<uint32_t>(42));
+    EXPECT_EQ(parsedReq.flags, static_cast<uint8_t>(0x01));
+
+    seamless::P2pReadyMessage ready{};
+    ready.sessionId = 0x12345678;
+    ready.tcpPort = 45678;
+    for (size_t i = 0; i < ready.authToken.size(); ++i) {
+        ready.authToken[i] = static_cast<uint8_t>(i + 1);
+    }
+    ready.ssid = "DIRECT-AB-PC";
+    ready.passphrase = "TestPass1234";
+    ready.goIps.push_back({192, 168, 137, 1});
+    ready.lanIps.push_back({192, 168, 1, 100});
+
+    const auto readyBytes = seamless::EncodeP2pReady(ready);
+    // 可直接封装到既有 BLE 8 字节帧头协议中
+    const auto bleFrames = seamless::EncodeMessageFrames(
+        readyBytes, 0x0021, 512, seamless::kMsgTypeP2pReady);
+    EXPECT_EQ(bleFrames.size(), static_cast<size_t>(1));
+
+    seamless::P2pReadyMessage parsedReady{};
+    EXPECT_TRUE(seamless::DecodeP2pReady(readyBytes, parsedReady));
+    EXPECT_EQ(parsedReady.sessionId, ready.sessionId);
+    EXPECT_EQ(parsedReady.tcpPort, ready.tcpPort);
+    EXPECT_EQ(parsedReady.ssid, ready.ssid);
+    EXPECT_EQ(parsedReady.passphrase, ready.passphrase);
+    EXPECT_EQ(parsedReady.goIps.size(), static_cast<size_t>(1));
+    EXPECT_EQ(seamless::FormatIpv4(parsedReady.goIps[0]), "192.168.137.1");
+    EXPECT_EQ(parsedReady.lanIps.size(), static_cast<size_t>(1));
+    EXPECT_EQ(seamless::FormatIpv4(parsedReady.lanIps[0]), "192.168.1.100");
+
+    seamless::P2pHandshake hs{};
+    hs.sessionId = ready.sessionId;
+    hs.authToken = ready.authToken;
+    const auto hsBytes = seamless::EncodeP2pHandshake(hs);
+    EXPECT_EQ(hsBytes.size(), seamless::kP2pHandshakeSize);
+    seamless::P2pHandshake parsedHs{};
+    EXPECT_TRUE(seamless::DecodeP2pHandshake(hsBytes.data(), hsBytes.size(), parsedHs));
+    EXPECT_EQ(parsedHs.sessionId, hs.sessionId);
+    EXPECT_TRUE(parsedHs.authToken == hs.authToken);
+
+    const auto ackBytes = seamless::EncodeP2pHandshakeAck(0);
+    uint16_t status = 99;
+    EXPECT_TRUE(seamless::DecodeP2pHandshakeAck(ackBytes.data(), ackBytes.size(), status));
+    EXPECT_EQ(status, static_cast<uint16_t>(0));
+}
+
+// 17. M10 内容格式校验、自动通道路由与下载目录落盘测试
+void TestContentValidationChannelAndDownloads() {
+    // 自动通道选择：<= 16 KB 纯文本走 BLE，其余走 P2P
+    EXPECT_EQ(
+        seamless::SelectTransferChannel(seamless::TransferContentKind::Text, 128),
+        seamless::TransferChannel::Ble);
+    EXPECT_EQ(
+        seamless::SelectTransferChannel(seamless::TransferContentKind::Text, seamless::kMaxMessageBytes),
+        seamless::TransferChannel::Ble);
+    EXPECT_EQ(
+        seamless::SelectTransferChannel(seamless::TransferContentKind::Text, seamless::kMaxMessageBytes + 1),
+        seamless::TransferChannel::P2p);
+    EXPECT_EQ(
+        seamless::SelectTransferChannel(seamless::TransferContentKind::Image, 1024),
+        seamless::TransferChannel::P2p);
+    EXPECT_EQ(
+        seamless::SelectTransferChannel(seamless::TransferContentKind::File, 512),
+        seamless::TransferChannel::P2p);
+
+    // PNG 合法与伪造校验
+    const std::vector<uint8_t> validPng = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01};
+    const auto pngRes = seamless::ValidateTransferContent(
+        seamless::TransferContentKind::Image, "image/png", "shot.png", validPng);
+    EXPECT_TRUE(pngRes.valid);
+    EXPECT_EQ(pngRes.resolvedKind, seamless::TransferContentKind::Image);
+    EXPECT_EQ(pngRes.resolvedMime, "image/png");
+
+    const std::vector<uint8_t> fakePng = {'N', 'O', 'T', '_', 'P', 'N', 'G', '!'};
+    const auto fakePngRes = seamless::ValidateTransferContent(
+        seamless::TransferContentKind::Image, "image/png", "fake.png", fakePng);
+    EXPECT_FALSE(fakePngRes.valid);
+
+    // PDF 合法与伪造校验
+    const std::vector<uint8_t> validPdf = {'%', 'P', 'D', 'F', '-', '1', '.', '7', '\n'};
+    const auto pdfRes = seamless::ValidateTransferContent(
+        seamless::TransferContentKind::File, "application/pdf", "..\\..\\report.pdf", validPdf);
+    EXPECT_TRUE(pdfRes.valid);
+    EXPECT_EQ(pdfRes.resolvedKind, seamless::TransferContentKind::File);
+    EXPECT_EQ(pdfRes.sanitizedFileName, "report.pdf");
+
+    const auto badPdfRes = seamless::ValidateTransferContent(
+        seamless::TransferContentKind::File, "application/pdf", "bad.pdf", fakePng);
+    EXPECT_FALSE(badPdfRes.valid);
+
+    // Word .docx (ZIP PK\x03\x04) 与 .doc (OLE2) 校验
+    const std::vector<uint8_t> validDocx = {0x50, 0x4B, 0x03, 0x04, 0x14, 0x00};
+    EXPECT_TRUE(seamless::ValidateTransferContent(
+        seamless::TransferContentKind::File, "", "spec.docx", validDocx).valid);
+    const std::vector<uint8_t> validDoc = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00};
+    EXPECT_TRUE(seamless::ValidateTransferContent(
+        seamless::TransferContentKind::File, "", "legacy.doc", validDoc).valid);
+
+    // SHA-256 校验码稳定性
+    std::array<uint8_t, seamless::kP2pSha256Size> h1{}, h2{};
+    EXPECT_TRUE(seamless::ComputeSha256(validPdf.data(), validPdf.size(), h1));
+    EXPECT_TRUE(seamless::ComputeSha256(validPdf.data(), validPdf.size(), h2));
+    EXPECT_TRUE(h1 == h2);
+
+    // 下载目录落盘与同名去重测试
+    const auto tmpDir = MakeTempDir(L"downloads");
+    std::filesystem::path saved1, saved2;
+    std::string err;
+    EXPECT_TRUE(seamless::SaveBinaryFileToDirectory(tmpDir, "report.pdf", validPdf, saved1, err));
+    EXPECT_EQ(saved1.filename().wstring(), L"report.pdf");
+    EXPECT_TRUE(seamless::SaveBinaryFileToDirectory(tmpDir, "report.pdf", validPdf, saved2, err));
+    EXPECT_EQ(saved2.filename().wstring(), L"report (1).pdf");
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -698,6 +824,8 @@ int main() {
     RunTest("TestHotkeyValidationAndFormat", TestHotkeyValidationAndFormat);
     RunTest("TestConfigStoreHotkeyPersistence", TestConfigStoreHotkeyPersistence);
     RunTest("TestAckPayloadRoundTrip", TestAckPayloadRoundTrip);
+    RunTest("TestP2pProtocolRoundTrip", TestP2pProtocolRoundTrip);
+    RunTest("TestContentValidationChannelAndDownloads", TestContentValidationChannelAndDownloads);
 
     std::cout << "\nUnit tests finished: " << gPassed << " passed, " << gFailed << " failed.\n";
     return gFailed == 0 ? 0 : 1;

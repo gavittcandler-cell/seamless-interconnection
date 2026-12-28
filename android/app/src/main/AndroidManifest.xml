@@ -12,15 +12,26 @@
     <uses-permission
         android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
+    <!-- Android 11/12 Wi-Fi Direct 与 BLE 兼容定位权限 -->
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+        android:maxSdkVersion="32" />
 
     <!-- Android 12+ (API >= 31) BLE 权限 -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- M10 P2P Wi-Fi Direct / 局域网高速直连权限 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
 
     <!-- Android 13+ (API >= 33) 通知权限：用于后台 Toast / 状态通知；若拒绝则自动降级 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -53,15 +64,33 @@
             </intent-filter>
         </activity>
 
-        <!-- 透明无感 Activity：仅用于瞬时获取窗口焦点读取剪贴板并投送 -->
+        <!-- 透明无感 Activity：用于磁贴读取剪贴板（文本/图片/文件）及系统分享直投 -->
         <activity
             android:name=".ClipboardSendActivity"
             android:excludeFromRecents="true"
-            android:exported="false"
+            android:exported="true"
+            android:label="无感投送到电脑"
             android:launchMode="singleInstance"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@style/Theme.SeamlessInterconnection.Translucent" />
+            android:theme="@style/Theme.SeamlessInterconnection.Translucent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- FileProvider：供系统剪贴板安全引用缓存图片 content:// URI（不落盘用户相册） -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- 快捷设置磁贴 -->
         <service

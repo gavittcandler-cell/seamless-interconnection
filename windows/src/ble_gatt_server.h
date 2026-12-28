@@ -54,6 +54,8 @@ struct SendTextOutcome {
 struct BleServerCallbacks {
     // 收到手机端写入的原始 UTF-8 字节流；返回 true 表示成功写入剪贴板。
     std::function<bool(const std::vector<uint8_t>& rawUtf8)> onTextWritten;
+    // 收到手机端写入的扩展控制信令（如 P2P_REQUEST 0x10 / P2P_CLOSE 0x13）。
+    std::function<void(uint8_t msgType, const std::vector<uint8_t>& payload)> onControlMessageReceived;
     // 状态变化通知（供托盘更新状态行与图标颜色）。
     std::function<void(const BleStatusSnapshot& status)> onStatusChanged;
     // 电脑 -> 手机反向文本发送完成回调（含端到端回执结果）。
@@ -83,6 +85,9 @@ public:
     // 通过 BLE Notify 将 UTF-8 文本分片投送至当前已连接手机，并等待应用层写入回执。
     void RequestSendText(std::vector<uint8_t> rawUtf8, std::wstring preview);
 
+    // 通过 BLE Notify 发送 P2P 控制信令（0x11 READY / 0x12 REJECT / 0x13 CLOSE），不占用文本回执槽。
+    void RequestSendControlMessage(uint8_t msgType, std::vector<uint8_t> payload);
+
 private:
     enum class CommandType {
         StartOrRebuild,
@@ -96,6 +101,7 @@ private:
         LinkStateChanged,
         MaxPduChanged,
         SendText,
+        SendControl,
         AckReceived,
         DeviceChanged,
         Shutdown,
@@ -107,6 +113,7 @@ private:
         std::wstring deviceId;
         uint16_t maxPduSize = 23;
         bool linkConnected = false;
+        uint8_t controlMsgType = 0;
         std::vector<uint8_t> payload;
         std::wstring preview;
         uint16_t ackedMsgId = 0;

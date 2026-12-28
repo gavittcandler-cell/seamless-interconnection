@@ -469,6 +469,11 @@ struct BleGattServer::Impl {
                                 if (owner.callbacks_.onTextWritten) {
                                     writeOk = owner.callbacks_.onTextWritten(feedRes.payload);
                                 }
+                            } else if (feedRes.msgType >= 0x10 && feedRes.msgType <= 0x1F) {
+                                if (owner.callbacks_.onControlMessageReceived) {
+                                    owner.callbacks_.onControlMessageReceived(feedRes.msgType, feedRes.payload);
+                                }
+                                writeOk = true;
                             } else {
                                 owner.logger_.Warn(
                                     "[分片重组] 忽略未知消息类型 msgType=" + std::to_string(feedRes.msgType));
@@ -1017,6 +1022,84 @@ struct BleGattServer::Impl {
             " 帧 Notify 已发出，等待手机端写入回执 (msgId=" + std::to_string(msgId) + ")...");
     }
 
+    void HandleSendControlOnWorker(
+        BleGattServer& owner,
+        uint8_t msgType,
+        const std::vector<uint8_t>& payload) {
+        if (payload.empty() || payload.size() > kMaxMessageBytes || !textChar || !isClientConnected) {
+            owner.logger_.Warn(
+                "[BLE 信令] 无法发送控制帧 msgType=" + std::to_string(msgType) +
+                "（未连接或载荷非法）");
+            return;
+        }
+
+        GattSubscribedClient targetClient{nullptr};
+        uint16_t sessionMtu = currentMaxPduSize;
+        try {
+            auto clients = textChar.SubscribedClients();
+            for (uint32_t i = 0; i < clients.Size(); ++i) {
+                auto c = clients.GetAt(i);
+                auto sess = c.Session();
+                if (sess && std::wstring(sess.DeviceId().Id()) == trackedDeviceId) {
+                    targetClient = c;
+                    if (sess.MaxPduSize() >= 23) {
+                        sessionMtu = std::max(sessionMtu, sess.MaxPduSize());
+                    }
+                    break;
+                }
+            }
+            if (!targetClient && clients.Size() > 0) {
+                targetClient = clients.GetAt(0);
+                auto sess = targetClient.Session();
+                if (sess && sess.MaxPduSize() >= 23) {
+                    sessionMtu = std::max(sessionMtu, sess.MaxPduSize());
+                }
+            }
+        } catch (...) {
+        }
+        if (!targetClient) {
+            owner.logger_.Warn("[BLE 信令] 未找到已订阅客户端，放弃发送控制帧");
+            return;
+        }
+
+        const size_t rawMaxFrame = (sessionMtu > 3) ? static_cast<size_t>(sessionMtu - 3) : 20;
+        const size_t maxFrameBytes = std::max<size_t>(20, std::min<size_t>(rawMaxFrame, 512));
+        const uint16_t msgId = AllocateOutgoingMsgId();
+        const auto frames = EncodeMessageFrames(payload, msgId, maxFrameBytes, msgType);
+        if (frames.empty()) {
+            return;
+        }
+
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (owner.stopping_.load() || !isClientConnected || !textChar) {
+                return;
+            }
+            try {
+                auto buf = BytesToBuffer(frames[i].data(), frames[i].size());
+                auto res = textChar.NotifyValueAsync(buf, targetClient).get();
+                if (res.Status() != GattCommunicationStatus::Success) {
+                    owner.logger_.Warn(
+                        "[BLE 信令] Notify 发送控制帧失败 msgType=" + std::to_string(msgType) +
+                        " chunk=" + std::to_string(i));
+                    return;
+                }
+            } catch (const winrt::hresult_error& ex) {
+                owner.logger_.Warn("[BLE 信令] Notify 异常: " + FormatHResult(ex));
+                return;
+            } catch (...) {
+                return;
+            }
+        }
+        owner.logger_.Info(
+            "[BLE 信令] 已下发控制消息 msgType=0x" +
+            ([msgType] {
+                std::ostringstream oss;
+                oss << std::hex << static_cast<int>(msgType);
+                return oss.str();
+            })() +
+            " (" + std::to_string(payload.size()) + " B, " + std::to_string(frames.size()) + " 帧)");
+    }
+
     void HandleAckReceivedOnWorker(BleGattServer& owner, uint16_t ackedMsgId, uint8_t resultCode) {
         if (!pendingAck.active) {
             owner.logger_.Info(
@@ -1149,6 +1232,14 @@ void BleGattServer::RequestSendText(std::vector<uint8_t> rawUtf8, std::wstring p
     EnqueueCommand(std::move(cmd));
 }
 
+void BleGattServer::RequestSendControlMessage(uint8_t msgType, std::vector<uint8_t> payload) {
+    Command cmd;
+    cmd.type = CommandType::SendControl;
+    cmd.controlMsgType = msgType;
+    cmd.payload = std::move(payload);
+    EnqueueCommand(std::move(cmd));
+}
+
 void BleGattServer::EnqueueCommand(Command cmd) {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -1260,6 +1351,10 @@ void BleGattServer::WorkerLoop() {
 
             case CommandType::SendText:
                 impl_->HandleSendTextOnWorker(*this, cmd.payload, cmd.preview);
+                break;
+
+            case CommandType::SendControl:
+                impl_->HandleSendControlOnWorker(*this, cmd.controlMsgType, cmd.payload);
                 break;
 
             case CommandType::AckReceived:

@@ -5,6 +5,7 @@
 #include "clipboard_reader.h"
 #include "clipboard_writer.h"
 #include "config_store.h"
+#include "p2p_server.h"
 #include "recovery_guard.h"
 #include "rolling_logger.h"
 
@@ -69,6 +70,9 @@ private:
     void OnCommand(UINT cmdId);
     void OnPowerBroadcast(WPARAM powerEvent);
     bool HandleClipboardWriteFromBle(const std::vector<uint8_t>& rawUtf8);
+    void HandleBleControlMessage(uint8_t msgType, const std::vector<uint8_t>& payload);
+    P2pReceiveResult HandleP2pContentReceived(const P2pIncomingContent& content);
+    void HandleP2pSendFinished(const P2pSendOutcome& outcome);
     void HandleStatusUpdateFromBle(const BleStatusSnapshot& status);
     void HandleSendTextFinishedFromBle(const SendTextOutcome& outcome);
 
@@ -86,6 +90,7 @@ private:
 
     AppConfig config_{};
     std::unique_ptr<BleGattServer> bleServer_;
+    std::unique_ptr<P2pServer> p2pServer_;
 
     enum class ActiveBalloonKind {
         None,
