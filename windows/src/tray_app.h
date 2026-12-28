@@ -2,6 +2,7 @@
 
 #include "autostart_manager.h"
 #include "ble_gatt_server.h"
+#include "clipboard_reader.h"
 #include "clipboard_writer.h"
 #include "config_store.h"
 #include "recovery_guard.h"
@@ -30,6 +31,7 @@ public:
         ConfigStore& configStore,
         AutostartManager& autostartManager,
         ClipboardWriter& clipboardWriter,
+        ClipboardReader& clipboardReader,
         RecoveryGuard& recoveryGuard);
     ~TrayApp();
 
@@ -59,11 +61,16 @@ private:
     void WaitProcessAndRefreshEnvAsync(HANDLE processHandle);
     void PromptAndOpenPairingSettings();
     void PromptAndOpenBtPowerSettings();
+    void OpenHotkeySettingsDialog();
+    bool RegisterConfiguredHotkey(uint32_t modifiers, uint32_t vk, uint32_t* outError = nullptr);
+    void UnregisterSendHotkey();
+    void TriggerSendClipboardToPhone();
 
     void OnCommand(UINT cmdId);
     void OnPowerBroadcast(WPARAM powerEvent);
     bool HandleClipboardWriteFromBle(const std::vector<uint8_t>& rawUtf8);
     void HandleStatusUpdateFromBle(const BleStatusSnapshot& status);
+    void HandleSendTextFinishedFromBle(const SendTextOutcome& outcome);
 
     HINSTANCE hInstance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -74,6 +81,7 @@ private:
     ConfigStore& configStore_;
     AutostartManager& autostartManager_;
     ClipboardWriter& clipboardWriter_;
+    ClipboardReader& clipboardReader_;
     RecoveryGuard& recoveryGuard_;
 
     AppConfig config_{};
@@ -90,6 +98,8 @@ private:
     HICON iconBlue_ = nullptr;
     HICON iconGray_ = nullptr;
     bool trayAdded_ = false;
+    bool sendHotkeyRegistered_ = false;
+    bool hotkeyDialogOpen_ = false;
     ActiveBalloonKind lastBalloonKind_ = ActiveBalloonKind::None;
     bool pairingNotifyEnabled_ = true;
     bool pairingNotifyPromptShown_ = false;

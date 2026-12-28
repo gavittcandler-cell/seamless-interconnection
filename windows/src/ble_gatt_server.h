@@ -32,11 +32,32 @@ struct BleStatusSnapshot {
     std::wstring displayText = L"正在初始化 BLE 服务...";
 };
 
+enum class SendTextResultKind {
+    Success,
+    NotConnected,
+    Busy,
+    Empty,
+    PayloadTooLarge,
+    NotifyFailed,
+    PeerWriteFailed,
+    AckTimeout,
+    Disconnected,
+};
+
+struct SendTextOutcome {
+    SendTextResultKind kind = SendTextResultKind::NotConnected;
+    size_t rawBytes = 0;
+    std::wstring preview;
+    std::wstring detail;
+};
+
 struct BleServerCallbacks {
     // 收到手机端写入的原始 UTF-8 字节流；返回 true 表示成功写入剪贴板。
     std::function<bool(const std::vector<uint8_t>& rawUtf8)> onTextWritten;
     // 状态变化通知（供托盘更新状态行与图标颜色）。
     std::function<void(const BleStatusSnapshot& status)> onStatusChanged;
+    // 电脑 -> 手机反向文本发送完成回调（含端到端回执结果）。
+    std::function<void(const SendTextOutcome& outcome)> onSendTextFinished;
 };
 
 class BleGattServer {
@@ -59,6 +80,9 @@ public:
     // 硬件设备变化（如 USB 蓝牙适配器重新插拔）时尝试重新绑定蓝牙适配器。
     void NotifyDeviceChange();
 
+    // 通过 BLE Notify 将 UTF-8 文本分片投送至当前已连接手机，并等待应用层写入回执。
+    void RequestSendText(std::vector<uint8_t> rawUtf8, std::wstring preview);
+
 private:
     enum class CommandType {
         StartOrRebuild,
@@ -70,6 +94,9 @@ private:
         EnsureAdvertising,
         ResolveConnectedClient,
         LinkStateChanged,
+        MaxPduChanged,
+        SendText,
+        AckReceived,
         DeviceChanged,
         Shutdown,
     };
@@ -80,11 +107,16 @@ private:
         std::wstring deviceId;
         uint16_t maxPduSize = 23;
         bool linkConnected = false;
+        std::vector<uint8_t> payload;
+        std::wstring preview;
+        uint16_t ackedMsgId = 0;
+        uint8_t ackResultCode = 0;
     };
 
     void EnqueueCommand(Command cmd);
     void WorkerLoop();
     void EmitStatus(BleStatusKind kind, std::wstring text);
+    void EmitSendResult(SendTextOutcome outcome);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

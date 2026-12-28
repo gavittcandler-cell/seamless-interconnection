@@ -13,6 +13,10 @@ package com.seamless.interconnection
 object FrameCodec {
     const val PROTOCOL_VERSION: Byte = 0x01
     const val MSG_TYPE_CLIPBOARD_TEXT: Byte = 0x01
+    const val MSG_TYPE_CLIPBOARD_ACK: Byte = 0x02
+    const val ACK_RESULT_SUCCESS: Byte = 0x00
+    const val ACK_RESULT_WRITE_FAILED: Byte = 0x01
+    const val ACK_PAYLOAD_SIZE: Int = 3
     const val HEADER_SIZE: Int = 8
     const val MAX_MESSAGE_BYTES: Int = 16 * 1024 // 16 KB (16,384 bytes)
     const val MAX_ANDROID_WRITE_BYTES: Int = 512
@@ -66,6 +70,25 @@ object FrameCodec {
             offset += chunkLen
         }
         return frames
+    }
+
+    /**
+     * 构造固定 11 字节的应用层接收回执帧（8 字节标准帧头 + 2 字节大端序 ackedMsgId + 1 字节 resultCode）。
+     */
+    fun encodeReceiveAck(
+        ackedMsgId: Int,
+        ackFrameMsgId: Int,
+        success: Boolean,
+    ): ByteArray {
+        val frame = ByteArray(HEADER_SIZE + ACK_PAYLOAD_SIZE)
+        frame[0] = PROTOCOL_VERSION
+        frame[1] = MSG_TYPE_CLIPBOARD_ACK
+        writeBe16(frame, 2, ackFrameMsgId and 0xFFFF)
+        writeBe16(frame, 4, 0)
+        writeBe16(frame, 6, 1)
+        writeBe16(frame, HEADER_SIZE, ackedMsgId and 0xFFFF)
+        frame[HEADER_SIZE + 2] = if (success) ACK_RESULT_SUCCESS else ACK_RESULT_WRITE_FAILED
+        return frame
     }
 
     /**

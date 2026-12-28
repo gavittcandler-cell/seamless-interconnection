@@ -1,5 +1,8 @@
 #include "tray_app.h"
 #include "bt_power_saving_checker.h"
+#include "frame_reassembler.h"
+#include "hotkey_dialog.h"
+#include "hotkey_util.h"
 #include "pairing_notify_checker.h"
 #include "utf8_util.h"
 
@@ -22,6 +25,9 @@ constexpr UINT WM_APP_STATUS_UPDATE = WM_APP + 2;
 constexpr UINT WM_APP_CLIPBOARD_WRITE = WM_APP + 3;
 constexpr UINT WM_APP_ENV_CHECK_DONE = WM_APP + 4;
 constexpr UINT WM_APP_REFRESH_ENV_REQUEST = WM_APP + 5;
+constexpr UINT WM_APP_SEND_TEXT_DONE = WM_APP + 6;
+
+constexpr int kHotkeySendClipboardId = 1;
 
 constexpr UINT_PTR kTimerWakeDebounce = 1001;
 constexpr const wchar_t* kAppVersionText = L"v1.0";
@@ -37,6 +43,7 @@ constexpr UINT IDM_EXIT = 2007;
 constexpr UINT IDM_OPEN_PAIRING_SETTINGS = 2008;
 constexpr UINT IDM_OPEN_BT_POWER_SETTINGS = 2009;
 constexpr UINT IDM_INFO = 2010;
+constexpr UINT IDM_SET_SEND_HOTKEY = 2011;
 
 struct EnvCheckPayload {
     bool pairingNotifyEnabled = true;
@@ -182,12 +189,14 @@ TrayApp::TrayApp(
     ConfigStore& configStore,
     AutostartManager& autostartManager,
     ClipboardWriter& clipboardWriter,
+    ClipboardReader& clipboardReader,
     RecoveryGuard& recoveryGuard)
     : hInstance_(hInstance),
       logger_(logger),
       configStore_(configStore),
       autostartManager_(autostartManager),
       clipboardWriter_(clipboardWriter),
+      clipboardReader_(clipboardReader),
       recoveryGuard_(recoveryGuard) {}
 
 TrayApp::~TrayApp() {
@@ -208,7 +217,8 @@ int TrayApp::Run() {
     logger_.Info(
         std::string("应用配置已加载: notify_on_clipboard=") +
         (config_.notifyOnClipboard ? "1" : "0") +
-        ", autostart=" + (autostartManager_.IsEnabled() ? "1" : "0"));
+        ", autostart=" + (autostartManager_.IsEnabled() ? "1" : "0") +
+        ", send_hotkey=" + WideToUtf8(FormatHotkeyDisplay(config_.sendHotkeyModifiers, config_.sendHotkeyVk)));
 
     CreateTrayIcons();
     wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -251,6 +261,23 @@ int TrayApp::Run() {
     }
 
     AddTrayIcon();
+    if (config_.HasSendHotkey()) {
+        uint32_t err = 0;
+        if (RegisterConfiguredHotkey(config_.sendHotkeyModifiers, config_.sendHotkeyVk, &err)) {
+            logger_.Info(
+                "[快捷键] 启动已注册全局投送快捷键: " +
+                WideToUtf8(FormatHotkeyDisplay(config_.sendHotkeyModifiers, config_.sendHotkeyVk)));
+        } else {
+            const std::wstring label = FormatHotkeyDisplay(config_.sendHotkeyModifiers, config_.sendHotkeyVk);
+            logger_.Warn(
+                "[快捷键] 启动注册全局投送快捷键失败: " + WideToUtf8(label) +
+                " (err=" + std::to_string(err) + ")");
+            ShowTrayNotification(
+                L"投送快捷键冲突",
+                L"已配置的快捷键 " + label + L" 已被其他程序占用，请右键托盘图标重新设置。",
+                NIIF_WARNING | NIIF_NOSOUND);
+        }
+    }
     RequestEnvironmentCheckAsync(/*allowBalloon=*/true);
 
     BleServerCallbacks callbacks;
@@ -259,6 +286,9 @@ int TrayApp::Run() {
     };
     callbacks.onStatusChanged = [this](const BleStatusSnapshot& status) {
         HandleStatusUpdateFromBle(status);
+    };
+    callbacks.onSendTextFinished = [this](const SendTextOutcome& outcome) {
+        HandleSendTextFinishedFromBle(outcome);
     };
     bleServer_ = std::make_unique<BleGattServer>(logger_, recoveryGuard_, std::move(callbacks));
     bleServer_->Start();
@@ -397,6 +427,28 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             RequestEnvironmentCheckAsync(/*allowBalloon=*/false);
             return 0;
 
+        case WM_APP_SEND_TEXT_DONE: {
+            std::unique_ptr<SendTextOutcome> outcome(reinterpret_cast<SendTextOutcome*>(lParam));
+            if (!outcome) return 0;
+            if (outcome->kind == SendTextResultKind::Success) {
+                const std::wstring body =
+                    outcome->preview + L" (" + std::to_wstring(outcome->rawBytes) + L" B)";
+                lastBalloonKind_ = ActiveBalloonKind::Clipboard;
+                ShowTrayNotification(L"已发送到手机", body);
+            } else {
+                const std::wstring detail =
+                    outcome->detail.empty() ? L"发送到手机失败，请稍后重试" : outcome->detail;
+                ShowTrayNotification(L"投送到手机失败", detail, NIIF_WARNING | NIIF_NOSOUND);
+            }
+            return 0;
+        }
+
+        case WM_HOTKEY:
+            if (static_cast<int>(wParam) == kHotkeySendClipboardId) {
+                TriggerSendClipboardToPhone();
+            }
+            return 0;
+
         case WM_APP_CLIPBOARD_WRITE: {
             auto* payload = reinterpret_cast<ClipboardDispatchPayload*>(lParam);
             if (!payload) return 0;
@@ -458,6 +510,7 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY:
+            UnregisterSendHotkey();
             KillTimer(hwnd_, kTimerWakeDebounce);
             if (powerNotify_) {
                 UnregisterSuspendResumeNotification(powerNotify_);
@@ -699,6 +752,10 @@ void TrayApp::ShowContextMenu() {
         AppendMenuW(menu, MF_STRING, IDM_OPEN_BT_POWER_SETTINGS, L"蓝牙节能断电已开启（前往关闭...）");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const std::wstring hotkeyMenuText = config_.HasSendHotkey()
+        ? (L"设置投送快捷键 (" + FormatHotkeyDisplay(config_.sendHotkeyModifiers, config_.sendHotkeyVk) + L")...")
+        : L"设置投送快捷键（未设置）...";
+    AppendMenuW(menu, MF_STRING, IDM_SET_SEND_HOTKEY, hotkeyMenuText.c_str());
     AppendMenuW(
         menu,
         MF_STRING | (config_.notifyOnClipboard ? MF_CHECKED : MF_UNCHECKED),
@@ -830,6 +887,11 @@ void TrayApp::OnCommand(UINT cmdId) {
             PromptAndOpenBtPowerSettings();
             break;
 
+        case IDM_SET_SEND_HOTKEY:
+            logger_.Info("[托盘菜单] 用户点击「设置投送快捷键...」");
+            OpenHotkeySettingsDialog();
+            break;
+
         case IDM_EXIT:
             logger_.Info("[托盘菜单] 用户点击「退出」");
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
@@ -888,6 +950,137 @@ void TrayApp::HandleStatusUpdateFromBle(const BleStatusSnapshot& status) {
     if (!shuttingDown_.load() && hwnd_) {
         PostMessageW(hwnd_, WM_APP_STATUS_UPDATE, 0, 0);
     }
+}
+
+void TrayApp::HandleSendTextFinishedFromBle(const SendTextOutcome& outcome) {
+    if (shuttingDown_.load() || !hwnd_) {
+        return;
+    }
+    auto copy = std::make_unique<SendTextOutcome>(outcome);
+    if (PostMessageW(hwnd_, WM_APP_SEND_TEXT_DONE, 0, reinterpret_cast<LPARAM>(copy.get()))) {
+        copy.release();
+    }
+}
+
+bool TrayApp::RegisterConfiguredHotkey(uint32_t modifiers, uint32_t vk, uint32_t* outError) {
+    if (outError) {
+        *outError = 0;
+    }
+    UnregisterSendHotkey();
+    if (modifiers == 0 || vk == 0 || !hwnd_) {
+        return true;
+    }
+    if (RegisterHotKey(hwnd_, kHotkeySendClipboardId, modifiers | MOD_NOREPEAT, vk)) {
+        sendHotkeyRegistered_ = true;
+        return true;
+    }
+    if (outError) {
+        *outError = GetLastError();
+    }
+    return false;
+}
+
+void TrayApp::UnregisterSendHotkey() {
+    if (sendHotkeyRegistered_ && hwnd_) {
+        UnregisterHotKey(hwnd_, kHotkeySendClipboardId);
+        sendHotkeyRegistered_ = false;
+    }
+}
+
+void TrayApp::OpenHotkeySettingsDialog() {
+    if (hotkeyDialogOpen_ || shuttingDown_.load()) {
+        return;
+    }
+    hotkeyDialogOpen_ = true;
+
+    const uint32_t oldMods = config_.sendHotkeyModifiers;
+    const uint32_t oldVk = config_.sendHotkeyVk;
+    // 打开设置窗口期间先暂停旧快捷键，避免录入时直接触发投送
+    UnregisterSendHotkey();
+
+    const auto result = ShowHotkeySettingsDialog(
+        hInstance_,
+        hwnd_,
+        oldMods,
+        oldVk,
+        [this](uint32_t newMods, uint32_t newVk, std::wstring& outErr) -> bool {
+            if (newMods == 0 && newVk == 0) {
+                UnregisterSendHotkey();
+                return true;
+            }
+            uint32_t winErr = 0;
+            if (!RegisterConfiguredHotkey(newMods, newVk, &winErr)) {
+                if (winErr == ERROR_HOTKEY_ALREADY_REGISTERED) {
+                    outErr = L"该快捷键已被系统或其他程序占用，请更换组合键。";
+                } else {
+                    outErr = L"注册快捷键失败（系统错误码 " + std::to_wstring(winErr) + L"），请更换组合键。";
+                }
+                return false;
+            }
+            return true;
+        });
+
+    hotkeyDialogOpen_ = false;
+
+    if (result.accepted) {
+        config_.sendHotkeyModifiers = result.modifiers;
+        config_.sendHotkeyVk = result.vk;
+        const bool saved = configStore_.Save(config_);
+        const std::wstring display = FormatHotkeyDisplay(config_.sendHotkeyModifiers, config_.sendHotkeyVk);
+        logger_.Info(
+            "[快捷键] 更新投送快捷键 -> " + WideToUtf8(display) +
+            (saved ? " (已保存)" : " (保存失败)"));
+        if (!saved) {
+            ShowTrayNotification(
+                L"保存快捷键失败",
+                L"快捷键当前已生效，但写入配置文件失败，重启后可能失效。",
+                NIIF_WARNING | NIIF_NOSOUND);
+        }
+    } else if (oldMods != 0 && oldVk != 0) {
+        // 取消设置时恢复原有快捷键
+        uint32_t err = 0;
+        if (!RegisterConfiguredHotkey(oldMods, oldVk, &err)) {
+            logger_.Warn("[快捷键] 恢复原快捷键失败, err=" + std::to_string(err));
+        }
+    }
+}
+
+void TrayApp::TriggerSendClipboardToPhone() {
+    if (shuttingDown_.load() || hotkeyDialogOpen_ || !bleServer_) {
+        return;
+    }
+    const auto readRes = clipboardReader_.ReadUnicodeText(hwnd_);
+    if (readRes.status == ClipboardReadStatus::EmptyOrNonText) {
+        logger_.Info("[电脑 -> 手机] 触发投送但剪贴板为空或非文本");
+        ShowTrayNotification(L"无法投送到手机", L"当前剪贴板无文本内容。", NIIF_WARNING | NIIF_NOSOUND);
+        return;
+    }
+    if (readRes.status == ClipboardReadStatus::LockFailed) {
+        logger_.Warn(
+            "[电脑 -> 手机] 读取剪贴板失败（重试 " + std::to_string(readRes.attemptsUsed) +
+            " 次, lastError=" + std::to_string(readRes.lastError) + "）");
+        ShowTrayNotification(L"无法投送到手机", L"剪贴板正被其他程序占用，请稍后重试。", NIIF_WARNING | NIIF_NOSOUND);
+        return;
+    }
+
+    const std::string utf8 = WideToUtf8(readRes.text);
+    if (utf8.empty()) {
+        ShowTrayNotification(L"无法投送到手机", L"当前剪贴板无文本内容。", NIIF_WARNING | NIIF_NOSOUND);
+        return;
+    }
+    if (utf8.size() > kMaxMessageBytes) {
+        logger_.Warn(
+            "[电脑 -> 手机] 剪贴板文本超过 16 KB 上限 (" + std::to_string(utf8.size()) + " B)");
+        ShowTrayNotification(
+            L"无法投送到手机",
+            L"剪贴板文本超过 16 KB 上限（当前 " + std::to_wstring(utf8.size()) + L" B），暂不支持蓝牙投送。",
+            NIIF_WARNING | NIIF_NOSOUND);
+        return;
+    }
+
+    std::vector<uint8_t> rawUtf8(utf8.begin(), utf8.end());
+    const std::wstring preview = BuildNotificationPreview(readRes.text, 40);
+    bleServer_->RequestSendText(std::move(rawUtf8), preview);
 }
 
 }  // namespace seamless

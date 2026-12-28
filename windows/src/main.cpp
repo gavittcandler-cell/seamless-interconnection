@@ -1,4 +1,5 @@
 #include "autostart_manager.h"
+#include "clipboard_reader.h"
 #include "clipboard_writer.h"
 #include "config_store.h"
 #include "recovery_guard.h"
@@ -40,6 +41,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     seamless::AutostartManager autostartManager;
     seamless::Win32ClipboardBackend clipboardBackend;
     seamless::ClipboardWriter clipboardWriter(clipboardBackend);
+    seamless::Win32ClipboardReadBackend clipboardReadBackend;
+    seamless::ClipboardReader clipboardReader(clipboardReadBackend);
     seamless::RecoveryGuard recoveryGuard;
 
     seamless::TrayApp app(
@@ -48,6 +51,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         configStore,
         autostartManager,
         clipboardWriter,
+        clipboardReader,
         recoveryGuard);
     const int exitCode = app.Run();
 

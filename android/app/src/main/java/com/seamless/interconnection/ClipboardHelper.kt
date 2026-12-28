@@ -1,5 +1,6 @@
 package com.seamless.interconnection
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 
@@ -17,5 +18,19 @@ object ClipboardHelper {
         val item = clip.getItemAt(0) ?: return null
         val text = item.coerceToText(context)?.toString()
         return text?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * 将文本写入系统剪贴板；返回 true 表示调用成功，异常或服务不可用时返回 false。
+     */
+    fun writeText(context: Context, text: String): Boolean {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return false
+        return try {
+            cm.setPrimaryClip(ClipData.newPlainText("SeamlessClipboard", text))
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }

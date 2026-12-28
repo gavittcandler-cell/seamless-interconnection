@@ -1,8 +1,10 @@
 #include "../src/autostart_manager.h"
 #include "../src/bt_power_saving_checker.h"
+#include "../src/clipboard_reader.h"
 #include "../src/clipboard_writer.h"
 #include "../src/config_store.h"
 #include "../src/frame_reassembler.h"
+#include "../src/hotkey_util.h"
 #include "../src/pairing_notify_checker.h"
 #include "../src/recovery_guard.h"
 #include "../src/rolling_logger.h"
@@ -520,6 +522,164 @@ void TestFrameReassemblerErrorAndTimeoutRecovery() {
     EXPECT_TRUE(reassembler.FeedFrame(framesA[1], 20050).status == seamless::FeedStatus::DroppedMismatch);
 }
 
+// 11. 剪贴板读取占锁重试与空/非文本拦截测试
+class FakeClipboardReadBackend final : public seamless::IClipboardReadBackend {
+public:
+    int lockFailCount = 0;
+    bool returnEmpty = false;
+    uint32_t errorCode = ERROR_ACCESS_DENIED;
+    int calls = 0;
+    std::wstring textToReturn = L"来自电脑的测试文本";
+
+    seamless::ClipboardReadStatus TryReadUnicodeText(
+        void*,
+        std::wstring& outText,
+        uint32_t& outError) override {
+        ++calls;
+        if (calls <= lockFailCount) {
+            outError = errorCode;
+            return seamless::ClipboardReadStatus::LockFailed;
+        }
+        if (returnEmpty) {
+            outError = 0;
+            return seamless::ClipboardReadStatus::EmptyOrNonText;
+        }
+        outText = textToReturn;
+        outError = 0;
+        return seamless::ClipboardReadStatus::Ok;
+    }
+};
+
+void TestClipboardReaderRetryAndEmpty() {
+    // 场景 A：前 2 次占锁失败，第 3 次读取成功
+    {
+        FakeClipboardReadBackend backend;
+        backend.lockFailCount = 2;
+        std::vector<uint32_t> sleeps;
+        seamless::ClipboardReader reader(backend, 5, 20, [&](uint32_t ms) { sleeps.push_back(ms); });
+
+        const auto res = reader.ReadUnicodeText(nullptr);
+        EXPECT_TRUE(res.status == seamless::ClipboardReadStatus::Ok);
+        EXPECT_EQ(res.attemptsUsed, 3);
+        EXPECT_EQ(res.text, L"来自电脑的测试文本");
+        EXPECT_EQ(sleeps.size(), static_cast<size_t>(2));
+    }
+
+    // 场景 B：空/非文本直接返回，不触发重试
+    {
+        FakeClipboardReadBackend backend;
+        backend.returnEmpty = true;
+        std::vector<uint32_t> sleeps;
+        seamless::ClipboardReader reader(backend, 5, 20, [&](uint32_t ms) { sleeps.push_back(ms); });
+
+        const auto res = reader.ReadUnicodeText(nullptr);
+        EXPECT_TRUE(res.status == seamless::ClipboardReadStatus::EmptyOrNonText);
+        EXPECT_EQ(res.attemptsUsed, 1);
+        EXPECT_TRUE(sleeps.empty());
+    }
+
+    // 场景 C：连续占锁耗尽全部重试次数
+    {
+        FakeClipboardReadBackend backend;
+        backend.lockFailCount = 10;
+        backend.errorCode = ERROR_LOCK_VIOLATION;
+        std::vector<uint32_t> sleeps;
+        seamless::ClipboardReader reader(backend, 5, 10, [&](uint32_t ms) { sleeps.push_back(ms); });
+
+        const auto res = reader.ReadUnicodeText(nullptr);
+        EXPECT_TRUE(res.status == seamless::ClipboardReadStatus::LockFailed);
+        EXPECT_EQ(res.attemptsUsed, 5);
+        EXPECT_EQ(res.lastError, static_cast<uint32_t>(ERROR_LOCK_VIOLATION));
+        EXPECT_EQ(sleeps.size(), static_cast<size_t>(4));
+    }
+}
+
+// 12. 快捷键组合校验与格式化测试
+void TestHotkeyValidationAndFormat() {
+    EXPECT_EQ(seamless::FormatHotkeyDisplay(0, 0), L"未设置");
+    EXPECT_EQ(seamless::FormatHotkeyDisplay(MOD_CONTROL | MOD_ALT, 'V'), L"Ctrl+Alt+V");
+    EXPECT_EQ(seamless::FormatHotkeyDisplay(MOD_CONTROL | MOD_SHIFT, VK_F8), L"Ctrl+Shift+F8");
+
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(0, 'V') == seamless::HotkeyValidationError::MissingModifier);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_SHIFT, 'A') == seamless::HotkeyValidationError::ShiftOnlyNotAllowed);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_SHIFT, VK_F5) == seamless::HotkeyValidationError::None);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_CONTROL, 'C') == seamless::HotkeyValidationError::ReservedSystemShortcut);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_CONTROL, 'V') == seamless::HotkeyValidationError::ReservedSystemShortcut);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_ALT, VK_F4) == seamless::HotkeyValidationError::ReservedSystemShortcut);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_CONTROL, VK_CONTROL) == seamless::HotkeyValidationError::InvalidKey);
+    EXPECT_TRUE(seamless::ValidateHotkeyCombination(MOD_CONTROL | MOD_ALT, 'V') == seamless::HotkeyValidationError::None);
+
+    // 常见应用内快捷键风险提示（允许保存前二次确认）
+    EXPECT_FALSE(seamless::GetCommonAppShortcutWarning(MOD_CONTROL | MOD_SHIFT, 'V').empty());
+    EXPECT_FALSE(seamless::GetCommonAppShortcutWarning(MOD_CONTROL, 'F').empty());
+    EXPECT_TRUE(seamless::GetCommonAppShortcutWarning(MOD_CONTROL | MOD_ALT, 'V').empty());
+}
+
+// 13. 配置文件快捷键持久化测试（默认未设置、保存读取、非法值自动清空）
+void TestConfigStoreHotkeyPersistence() {
+    const auto dir = MakeTempDir(L"hotkey_cfg");
+    const auto cfgPath = dir / L"config.ini";
+    seamless::ConfigStore store(cfgPath);
+
+    const auto defCfg = store.Load();
+    EXPECT_FALSE(defCfg.HasSendHotkey());
+    EXPECT_EQ(defCfg.sendHotkeyModifiers, static_cast<uint32_t>(0));
+    EXPECT_EQ(defCfg.sendHotkeyVk, static_cast<uint32_t>(0));
+
+    seamless::AppConfig savedCfg{};
+    savedCfg.notifyOnClipboard = false;
+    savedCfg.sendHotkeyModifiers = MOD_CONTROL | MOD_ALT;
+    savedCfg.sendHotkeyVk = 'V';
+    EXPECT_TRUE(store.Save(savedCfg));
+
+    const auto loaded = store.Load();
+    EXPECT_FALSE(loaded.notifyOnClipboard);
+    EXPECT_TRUE(loaded.HasSendHotkey());
+    EXPECT_EQ(loaded.sendHotkeyModifiers, static_cast<uint32_t>(MOD_CONTROL | MOD_ALT));
+    EXPECT_EQ(loaded.sendHotkeyVk, static_cast<uint32_t>('V'));
+
+    // 写入非法快捷键（Ctrl+C 保留键）时加载阶段自动清空
+    {
+        std::ofstream out(cfgPath, std::ios::out | std::ios::trunc);
+        out << "[general]\nnotify_on_clipboard=1\nsend_hotkey_modifiers=" << MOD_CONTROL
+            << "\nsend_hotkey_vk=" << static_cast<uint32_t>('C') << "\n";
+    }
+    const auto sanitized = store.Load();
+    EXPECT_FALSE(sanitized.HasSendHotkey());
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// 14. 应用层接收回执帧（msgType = 0x02）编码与解析测试
+void TestAckPayloadRoundTrip() {
+    const auto payloadOk = seamless::BuildAckPayload(0xABCD, seamless::kAckResultSuccess);
+    EXPECT_EQ(payloadOk.size(), seamless::kAckPayloadSize);
+    const auto frames = seamless::EncodeMessageFrames(
+        payloadOk, 0x0012, 512, seamless::kMsgTypeClipboardAck);
+    EXPECT_EQ(frames.size(), static_cast<size_t>(1));
+    EXPECT_EQ(frames[0].size(), seamless::kFrameHeaderSize + seamless::kAckPayloadSize);
+
+    seamless::FrameHeader hdr{};
+    EXPECT_TRUE(seamless::ParseFrameHeader(frames[0], hdr));
+    EXPECT_EQ(hdr.msgType, seamless::kMsgTypeClipboardAck);
+    EXPECT_EQ(hdr.msgId, static_cast<uint16_t>(0x0012));
+    EXPECT_EQ(hdr.chunkIndex, static_cast<uint16_t>(0));
+    EXPECT_EQ(hdr.totalChunks, static_cast<uint16_t>(1));
+
+    std::vector<uint8_t> extracted(
+        frames[0].begin() + static_cast<std::ptrdiff_t>(seamless::kFrameHeaderSize),
+        frames[0].end());
+    seamless::AckPayload parsed{};
+    EXPECT_TRUE(seamless::ParseAckPayload(extracted, parsed));
+    EXPECT_EQ(parsed.ackedMsgId, static_cast<uint16_t>(0xABCD));
+    EXPECT_EQ(parsed.resultCode, seamless::kAckResultSuccess);
+
+    // 长度不对的回执载荷应解析失败
+    EXPECT_FALSE(seamless::ParseAckPayload({0x01, 0x02}, parsed));
+    EXPECT_FALSE(seamless::ParseAckPayload({0x01, 0x02, 0x00, 0x00}, parsed));
+}
+
 }  // namespace
 
 int main() {
@@ -534,6 +694,10 @@ int main() {
     RunTest("TestBluetoothPowerSavingCheckerRegistry", TestBluetoothPowerSavingCheckerRegistry);
     RunTest("TestFrameReassemblerValidAndUtf8Boundary", TestFrameReassemblerValidAndUtf8Boundary);
     RunTest("TestFrameReassemblerErrorAndTimeoutRecovery", TestFrameReassemblerErrorAndTimeoutRecovery);
+    RunTest("TestClipboardReaderRetryAndEmpty", TestClipboardReaderRetryAndEmpty);
+    RunTest("TestHotkeyValidationAndFormat", TestHotkeyValidationAndFormat);
+    RunTest("TestConfigStoreHotkeyPersistence", TestConfigStoreHotkeyPersistence);
+    RunTest("TestAckPayloadRoundTrip", TestAckPayloadRoundTrip);
 
     std::cout << "\nUnit tests finished: " << gPassed << " passed, " << gFailed << " failed.\n";
     return gFailed == 0 ? 0 : 1;

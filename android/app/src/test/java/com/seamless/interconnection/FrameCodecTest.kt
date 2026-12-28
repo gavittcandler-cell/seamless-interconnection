@@ -86,4 +86,22 @@ class FrameCodecTest {
         assertNull(FrameCodec.decodeFrame(byteArrayOf(0x01, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x41)))
         assertNull(FrameCodec.decodeFrame(byteArrayOf(0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01)))
     }
+
+    @Test
+    fun `encodeReceiveAck produces 11-byte big-endian ack frame for success and failure`() {
+        val ackOk = FrameCodec.encodeReceiveAck(ackedMsgId = 0xBEEF, ackFrameMsgId = 0x002A, success = true)
+        assertEquals(FrameCodec.HEADER_SIZE + FrameCodec.ACK_PAYLOAD_SIZE, ackOk.size)
+        val decodedOk = FrameCodec.decodeFrame(ackOk)
+        assertNotNull(decodedOk)
+        assertEquals(FrameCodec.MSG_TYPE_CLIPBOARD_ACK, decodedOk!!.msgType)
+        assertEquals(0x002A, decodedOk.msgId)
+        assertEquals(0, decodedOk.chunkIndex)
+        assertEquals(1, decodedOk.totalChunks)
+        assertArrayEquals(byteArrayOf(0xBE.toByte(), 0xEF.toByte(), 0x00), decodedOk.payload)
+
+        val ackFail = FrameCodec.encodeReceiveAck(ackedMsgId = 0x0007, ackFrameMsgId = 0x002B, success = false)
+        val decodedFail = FrameCodec.decodeFrame(ackFail)
+        assertNotNull(decodedFail)
+        assertArrayEquals(byteArrayOf(0x00, 0x07, 0x01), decodedFail!!.payload)
+    }
 }

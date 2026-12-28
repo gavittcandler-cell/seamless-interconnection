@@ -105,6 +105,23 @@ class SeamlessApp : Application(), BleClientListener {
         uiListener?.onMessageReceived(text, byteLength)
     }
 
+    override fun onClipboardTextReceived(msgId: Int, text: String, byteLength: Int): Boolean {
+        val writeOk = ClipboardHelper.writeText(applicationContext, text)
+        val preview = if (text.length > 20) text.take(20) + "…" else text
+        if (writeOk) {
+            recordLog("[电脑 -> 手机] 已写入剪贴板 (msgId=$msgId, $byteLength B): $preview")
+            Toast.makeText(
+                applicationContext,
+                "已收到电脑剪贴板: $preview",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else {
+            recordLog("[电脑 -> 手机] 写入系统剪贴板失败 (msgId=$msgId, $byteLength B): $preview")
+        }
+        uiListener?.onMessageReceived(text, byteLength)
+        return writeOk
+    }
+
     override fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int) {
         val tag = if (success) "成功" else "失败(status=$status)"
         recordLog("[手机 -> 电脑] ($byteLength B) $tag: $text")

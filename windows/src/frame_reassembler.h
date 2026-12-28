@@ -8,9 +8,18 @@ namespace seamless {
 
 inline constexpr uint8_t kProtocolVersion = 0x01;
 inline constexpr uint8_t kMsgTypeClipboardText = 0x01;
+inline constexpr uint8_t kMsgTypeClipboardAck = 0x02;
 inline constexpr size_t kFrameHeaderSize = 8;
+inline constexpr size_t kAckPayloadSize = 3;
+inline constexpr uint8_t kAckResultSuccess = 0x00;
+inline constexpr uint8_t kAckResultWriteFailed = 0x01;
 inline constexpr size_t kMaxMessageBytes = 16 * 1024;  // 16 KB (16,384 bytes)
 inline constexpr uint64_t kHalfPacketTimeoutMs = 5000;
+
+struct AckPayload {
+    uint16_t ackedMsgId = 0;
+    uint8_t resultCode = kAckResultWriteFailed;
+};
 
 struct FrameHeader {
     uint8_t version = 0;
@@ -39,6 +48,12 @@ struct FeedResult {
 
 // 解析 8 字节大端序帧头；若长度不足或字段非法返回 false
 bool ParseFrameHeader(const std::vector<uint8_t>& frame, FrameHeader& outHeader);
+
+// 解析应用层接收回执载荷（3 字节：2 字节大端序 ackedMsgId + 1 字节 resultCode）
+bool ParseAckPayload(const std::vector<uint8_t>& payload, AckPayload& outAck);
+
+// 构造应用层接收回执载荷（供单测使用）
+std::vector<uint8_t> BuildAckPayload(uint16_t ackedMsgId, uint8_t resultCode);
 
 // 按 8 字节大端序帧头将消息切片编码为帧列表（供单测及后续双向扩展复用）
 std::vector<std::vector<uint8_t>> EncodeMessageFrames(

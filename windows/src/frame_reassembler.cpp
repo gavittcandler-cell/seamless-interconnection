@@ -37,6 +37,22 @@ bool ParseFrameHeader(const std::vector<uint8_t>& frame, FrameHeader& outHeader)
     return true;
 }
 
+bool ParseAckPayload(const std::vector<uint8_t>& payload, AckPayload& outAck) {
+    if (payload.size() != kAckPayloadSize) {
+        return false;
+    }
+    outAck.ackedMsgId = ReadBe16(payload.data());
+    outAck.resultCode = payload[2];
+    return true;
+}
+
+std::vector<uint8_t> BuildAckPayload(uint16_t ackedMsgId, uint8_t resultCode) {
+    std::vector<uint8_t> out(kAckPayloadSize);
+    WriteBe16(out.data(), ackedMsgId);
+    out[2] = resultCode;
+    return out;
+}
+
 std::vector<std::vector<uint8_t>> EncodeMessageFrames(
     const std::vector<uint8_t>& payload,
     uint16_t msgId,

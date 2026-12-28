@@ -5,6 +5,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
@@ -14,7 +17,9 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.Streams.h>
 
+#include <algorithm>
 #include <chrono>
+#include <random>
 #include <sstream>
 
 namespace seamless {
@@ -122,12 +127,49 @@ struct BleGattServer::Impl {
     GattSession trackedSession{nullptr};
     event_token connStatusToken{};
     event_token sessionStatusToken{};
+    event_token maxPduToken{};
     bool hasConnStatusToken = false;
     bool hasSessionStatusToken = false;
+    bool hasMaxPduToken = false;
 
     std::wstring trackedDeviceId;
     std::wstring connectedDeviceName;
     bool isClientConnected = false;
+    uint16_t currentMaxPduSize = 23;
+
+    // 反向发送（电脑 -> 手机）独立 msgId 与回执等待状态
+    uint16_t nextOutgoingMsgId = 1;
+    struct PendingAckState {
+        bool active = false;
+        uint16_t msgId = 0;
+        size_t rawBytes = 0;
+        std::wstring preview;
+        std::chrono::steady_clock::time_point deadline{};
+    } pendingAck;
+
+    Impl() {
+        std::random_device rd;
+        nextOutgoingMsgId = static_cast<uint16_t>((rd() % 65535) + 1);
+    }
+
+    uint16_t AllocateOutgoingMsgId() {
+        const uint16_t id = nextOutgoingMsgId;
+        nextOutgoingMsgId = static_cast<uint16_t>((static_cast<uint32_t>(id) + 1) & 0xFFFF);
+        return id;
+    }
+
+    void FailPendingAckIfAny(BleGattServer& owner, SendTextResultKind kind, const std::wstring& detail) {
+        if (!pendingAck.active) {
+            return;
+        }
+        SendTextOutcome outcome;
+        outcome.kind = kind;
+        outcome.rawBytes = pendingAck.rawBytes;
+        outcome.preview = pendingAck.preview;
+        outcome.detail = detail;
+        pendingAck = PendingAckState{};
+        owner.EmitSendResult(std::move(outcome));
+    }
 
     void DetachTrackedClient() {
         if (trackedLeDevice && hasConnStatusToken) {
@@ -137,6 +179,10 @@ struct BleGattServer::Impl {
         if (trackedSession && hasSessionStatusToken) {
             try { trackedSession.SessionStatusChanged(sessionStatusToken); } catch (...) {}
             hasSessionStatusToken = false;
+        }
+        if (trackedSession && hasMaxPduToken) {
+            try { trackedSession.MaxPduSizeChanged(maxPduToken); } catch (...) {}
+            hasMaxPduToken = false;
         }
         if (trackedSession) {
             try { trackedSession.Close(); } catch (...) {}
@@ -149,6 +195,7 @@ struct BleGattServer::Impl {
         trackedDeviceId.clear();
         connectedDeviceName.clear();
         isClientConnected = false;
+        currentMaxPduSize = 23;
         ResetReassembler();
     }
 
@@ -371,6 +418,38 @@ struct BleGattServer::Impl {
                     }
                     auto req = args.GetRequestAsync().get();
                     const auto raw = BufferToBytes(req.Value());
+
+                    // 优先识别单帧应用层回执（msgType = 0x02），绕过文本重组缓冲区，避免干扰双向并发
+                    FrameHeader quickHeader;
+                    if (ParseFrameHeader(raw, quickHeader) &&
+                        quickHeader.msgType == kMsgTypeClipboardAck &&
+                        quickHeader.chunkIndex == 0 &&
+                        quickHeader.totalChunks == 1) {
+                        std::vector<uint8_t> ackBytes(
+                            raw.begin() + static_cast<std::ptrdiff_t>(kFrameHeaderSize), raw.end());
+                        AckPayload ack{};
+                        bool ackValid = ParseAckPayload(ackBytes, ack);
+                        if (ackValid) {
+                            Command ackCmd;
+                            ackCmd.type = CommandType::AckReceived;
+                            ackCmd.ackedMsgId = ack.ackedMsgId;
+                            ackCmd.ackResultCode = ack.resultCode;
+                            owner.EnqueueCommand(std::move(ackCmd));
+                        } else {
+                            owner.logger_.Warn(
+                                "[反向回执] 收到长度异常的 ACK 帧 (rawLen=" + std::to_string(raw.size()) + ")");
+                        }
+                        if (req.Option() == GattWriteOption::WriteWithResponse) {
+                            if (ackValid) {
+                                req.Respond();
+                            } else {
+                                req.RespondWithProtocolError(GattProtocolError::UnlikelyError());
+                            }
+                        }
+                        try { deferral.Complete(); } catch (...) {}
+                        return;
+                    }
+
                     FeedResult feedRes;
                     {
                         std::lock_guard<std::mutex> lock(reassemblerMutex);
@@ -688,6 +767,22 @@ struct BleGattServer::Impl {
                                     }
                                 });
                             hasSessionStatusToken = true;
+
+                            maxPduToken = trackedSession.MaxPduSizeChanged(
+                                [&owner, capturedId](GattSession const& sender, winrt::Windows::Foundation::IInspectable const&) {
+                                    if (owner.stopping_.load()) {
+                                        return;
+                                    }
+                                    try {
+                                        Command cmd;
+                                        cmd.type = CommandType::MaxPduChanged;
+                                        cmd.deviceId = capturedId;
+                                        cmd.maxPduSize = sender.MaxPduSize();
+                                        owner.EnqueueCommand(std::move(cmd));
+                                    } catch (...) {
+                                    }
+                                });
+                            hasMaxPduToken = true;
                         }
                     } catch (const winrt::hresult_error& ex) {
                         owner.logger_.Warn("[GattSession 绑定] 异常: " + FormatHResult(ex));
@@ -714,11 +809,14 @@ struct BleGattServer::Impl {
         }
 
         connectedDeviceName = friendlyName;
+        if (effectiveMtu >= 23) {
+            currentMaxPduSize = effectiveMtu;
+        }
         if (liveConnected) {
             isClientConnected = true;
             owner.logger_.Info(
                 "[已连接] 设备=" + WideToUtf8(friendlyName) +
-                " | MTU(MaxPduSize)=" + std::to_string(effectiveMtu) + " B");
+                " | MTU(MaxPduSize)=" + std::to_string(currentMaxPduSize) + " B");
             owner.EmitStatus(BleStatusKind::Connected, L"已连接：" + friendlyName);
         } else {
             isClientConnected = false;
@@ -754,26 +852,202 @@ struct BleGattServer::Impl {
                 } catch (...) {
                 }
             }
+            if (effectiveMtu >= 23) {
+                currentMaxPduSize = effectiveMtu;
+            }
             isClientConnected = true;
             owner.logger_.Info(
                 "[已连接] 链路恢复 (" + source + ") 设备=" + WideToUtf8(displayName) +
-                " | MTU(MaxPduSize)=" + std::to_string(effectiveMtu) + " B");
+                " | MTU(MaxPduSize)=" + std::to_string(currentMaxPduSize) + " B");
             owner.EmitStatus(BleStatusKind::Connected, L"已连接：" + displayName);
             return;
         }
 
         if (!isClientConnected) {
             ResetReassembler();
+            FailPendingAckIfAny(owner, SendTextResultKind::Disconnected, L"等待手机确认期间蓝牙已断开");
             return;
         }
         isClientConnected = false;
         ResetReassembler();
+        FailPendingAckIfAny(owner, SendTextResultKind::Disconnected, L"等待手机确认期间蓝牙已断开");
         owner.logger_.Info(
             "[连接断开] 物理链路已断开 (" + source + "): " + WideToUtf8(displayName));
         if (provider) {
             owner.EmitStatus(BleStatusKind::Advertising, L"等待连接（广播中）");
             EnsureAdvertisingOnWorker(owner, "链路断开(" + source + ")", /*forceRestart=*/true);
         }
+    }
+
+    void HandleMaxPduChangedOnWorker(BleGattServer& owner, const std::wstring& deviceId, uint16_t maxPduSize) {
+        if (deviceId.empty() || deviceId != trackedDeviceId || maxPduSize < 23) {
+            return;
+        }
+        if (currentMaxPduSize != maxPduSize) {
+            currentMaxPduSize = maxPduSize;
+            owner.logger_.Info(
+                "[MTU 更新] 当前会话 MaxPduSize=" + std::to_string(currentMaxPduSize) + " B");
+        }
+    }
+
+    void HandleSendTextOnWorker(
+        BleGattServer& owner,
+        const std::vector<uint8_t>& rawUtf8,
+        const std::wstring& preview) {
+        if (rawUtf8.empty()) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::Empty, 0, preview, L"当前剪贴板为空"});
+            return;
+        }
+        if (rawUtf8.size() > kMaxMessageBytes) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::PayloadTooLarge, rawUtf8.size(), preview, L"文本超过 16 KB 上限，暂不支持蓝牙投送"});
+            return;
+        }
+        if (pendingAck.active) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::Busy, rawUtf8.size(), preview, L"上一条剪贴板正在等待手机确认，请稍后重试"});
+            return;
+        }
+        if (!textChar || !isClientConnected) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::NotConnected, rawUtf8.size(), preview, L"当前未连接手机，无法投送剪贴板"});
+            return;
+        }
+
+        GattSubscribedClient targetClient{nullptr};
+        uint16_t sessionMtu = currentMaxPduSize;
+        try {
+            auto clients = textChar.SubscribedClients();
+            for (uint32_t i = 0; i < clients.Size(); ++i) {
+                auto c = clients.GetAt(i);
+                auto sess = c.Session();
+                if (sess && std::wstring(sess.DeviceId().Id()) == trackedDeviceId) {
+                    targetClient = c;
+                    if (sess.MaxPduSize() >= 23) {
+                        sessionMtu = std::max(sessionMtu, sess.MaxPduSize());
+                    }
+                    break;
+                }
+            }
+            if (!targetClient && clients.Size() > 0) {
+                targetClient = clients.GetAt(0);
+                auto sess = targetClient.Session();
+                if (sess && sess.MaxPduSize() >= 23) {
+                    sessionMtu = std::max(sessionMtu, sess.MaxPduSize());
+                }
+            }
+        } catch (const winrt::hresult_error& ex) {
+            owner.logger_.Warn("[电脑 -> 手机] 读取已订阅客户端失败: " + FormatHResult(ex));
+        } catch (...) {
+        }
+
+        if (!targetClient) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::NotConnected, rawUtf8.size(), preview, L"手机尚未订阅 Notify 通道，请检查手机端连接"});
+            return;
+        }
+
+        if (trackedSession) {
+            try {
+                if (trackedSession.MaxPduSize() >= 23) {
+                    sessionMtu = std::max(sessionMtu, trackedSession.MaxPduSize());
+                }
+            } catch (...) {
+            }
+        }
+        currentMaxPduSize = sessionMtu;
+
+        const size_t rawMaxFrame = (sessionMtu > 3) ? static_cast<size_t>(sessionMtu - 3) : 20;
+        const size_t maxFrameBytes = std::max<size_t>(20, std::min<size_t>(rawMaxFrame, 512));
+        const uint16_t msgId = AllocateOutgoingMsgId();
+        const auto frames = EncodeMessageFrames(rawUtf8, msgId, maxFrameBytes, kMsgTypeClipboardText);
+        if (frames.empty()) {
+            owner.EmitSendResult(SendTextOutcome{
+                SendTextResultKind::NotifyFailed, rawUtf8.size(), preview, L"剪贴板文本分片编码失败"});
+            return;
+        }
+
+        owner.logger_.Info(
+            "[电脑 -> 手机] 开始投送 msgId=" + std::to_string(msgId) +
+            " (" + std::to_string(rawUtf8.size()) + " B, " +
+            std::to_string(frames.size()) + " 帧, maxFrame=" + std::to_string(maxFrameBytes) + " B)");
+
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (owner.stopping_.load() || !isClientConnected || !textChar) {
+                owner.logger_.Warn("[电脑 -> 手机] 发送中途链路断开或服务停止，中止剩余分片");
+                owner.EmitSendResult(SendTextOutcome{
+                    SendTextResultKind::Disconnected, rawUtf8.size(), preview, L"发送中途蓝牙连接已断开"});
+                return;
+            }
+            try {
+                auto buf = BytesToBuffer(frames[i].data(), frames[i].size());
+                auto res = textChar.NotifyValueAsync(buf, targetClient).get();
+                if (res.Status() != GattCommunicationStatus::Success) {
+                    owner.logger_.Warn(
+                        "[电脑 -> 手机] Notify 发送失败 msgId=" + std::to_string(msgId) +
+                        " chunk=" + std::to_string(i) + "/" + std::to_string(frames.size()) +
+                        " status=" + std::to_string(static_cast<int>(res.Status())));
+                    owner.EmitSendResult(SendTextOutcome{
+                        SendTextResultKind::NotifyFailed, rawUtf8.size(), preview, L"蓝牙发送失败，请检查手机连接状态"});
+                    return;
+                }
+            } catch (const winrt::hresult_error& ex) {
+                owner.logger_.Warn(
+                    "[电脑 -> 手机] Notify 异常 msgId=" + std::to_string(msgId) +
+                    " chunk=" + std::to_string(i) + ": " + FormatHResult(ex));
+                owner.EmitSendResult(SendTextOutcome{
+                    SendTextResultKind::NotifyFailed, rawUtf8.size(), preview, L"蓝牙发送异常，请稍后重试"});
+                return;
+            } catch (...) {
+                owner.logger_.Warn("[电脑 -> 手机] Notify 发生未知异常");
+                owner.EmitSendResult(SendTextOutcome{
+                    SendTextResultKind::NotifyFailed, rawUtf8.size(), preview, L"蓝牙发送发生未知异常"});
+                return;
+            }
+        }
+
+        pendingAck.active = true;
+        pendingAck.msgId = msgId;
+        pendingAck.rawBytes = rawUtf8.size();
+        pendingAck.preview = preview;
+        pendingAck.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        owner.logger_.Info(
+            "[电脑 -> 手机] 全部 " + std::to_string(frames.size()) +
+            " 帧 Notify 已发出，等待手机端写入回执 (msgId=" + std::to_string(msgId) + ")...");
+    }
+
+    void HandleAckReceivedOnWorker(BleGattServer& owner, uint16_t ackedMsgId, uint8_t resultCode) {
+        if (!pendingAck.active) {
+            owner.logger_.Info(
+                "[反向回执] 收到无对应等待任务的 ACK (ackedMsgId=" + std::to_string(ackedMsgId) +
+                ", result=" + std::to_string(resultCode) + ")，已忽略");
+            return;
+        }
+        if (pendingAck.msgId != ackedMsgId) {
+            owner.logger_.Warn(
+                "[反向回执] 收到 msgId 不匹配的 ACK (expect=" + std::to_string(pendingAck.msgId) +
+                ", actual=" + std::to_string(ackedMsgId) + ")，已忽略");
+            return;
+        }
+
+        SendTextOutcome outcome;
+        outcome.rawBytes = pendingAck.rawBytes;
+        outcome.preview = pendingAck.preview;
+        if (resultCode == kAckResultSuccess) {
+            outcome.kind = SendTextResultKind::Success;
+            owner.logger_.Info(
+                "[电脑 -> 手机] 收到手机端写入成功回执 (msgId=" + std::to_string(ackedMsgId) +
+                ", " + std::to_string(outcome.rawBytes) + " B)");
+        } else {
+            outcome.kind = SendTextResultKind::PeerWriteFailed;
+            outcome.detail = L"手机端写入系统剪贴板失败，请检查手机剪贴板权限";
+            owner.logger_.Warn(
+                "[电脑 -> 手机] 收到手机端写入失败回执 (msgId=" + std::to_string(ackedMsgId) +
+                ", resultCode=" + std::to_string(resultCode) + ")");
+        }
+        pendingAck = PendingAckState{};
+        owner.EmitSendResult(std::move(outcome));
     }
 
     void ResetBluetoothRadioOnWorker(BleGattServer& owner) {
@@ -867,6 +1141,14 @@ void BleGattServer::NotifyDeviceChange() {
     EnqueueCommand(Command{CommandType::DeviceChanged, "系统硬件设备变更"});
 }
 
+void BleGattServer::RequestSendText(std::vector<uint8_t> rawUtf8, std::wstring preview) {
+    Command cmd;
+    cmd.type = CommandType::SendText;
+    cmd.payload = std::move(rawUtf8);
+    cmd.preview = std::move(preview);
+    EnqueueCommand(std::move(cmd));
+}
+
 void BleGattServer::EnqueueCommand(Command cmd) {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -884,6 +1166,12 @@ void BleGattServer::EmitStatus(BleStatusKind kind, std::wstring text) {
     }
 }
 
+void BleGattServer::EmitSendResult(SendTextOutcome outcome) {
+    if (callbacks_.onSendTextFinished) {
+        callbacks_.onSendTextFinished(std::move(outcome));
+    }
+}
+
 void BleGattServer::WorkerLoop() {
     // 独立 MTA 工作线程：合法执行所有 WinRT 异步操作，且串行化所有状态变更，杜绝竞态。
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -891,11 +1179,31 @@ void BleGattServer::WorkerLoop() {
 
     for (;;) {
         Command cmd;
+        bool ackTimedOut = false;
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
-            queueCv_.wait(lock, [&] { return !queue_.empty(); });
-            cmd = std::move(queue_.front());
-            queue_.pop_front();
+            if (impl_->pendingAck.active) {
+                const bool hasCmd = queueCv_.wait_until(
+                    lock, impl_->pendingAck.deadline, [&] { return !queue_.empty(); });
+                if (!hasCmd) {
+                    ackTimedOut = true;
+                }
+            } else {
+                queueCv_.wait(lock, [&] { return !queue_.empty(); });
+            }
+            if (!ackTimedOut) {
+                cmd = std::move(queue_.front());
+                queue_.pop_front();
+            }
+        }
+
+        if (ackTimedOut) {
+            logger_.Warn(
+                "[电脑 -> 手机] 等待手机端写入回执超时 (msgId=" +
+                std::to_string(impl_->pendingAck.msgId) + ")");
+            impl_->FailPendingAckIfAny(
+                *this, SendTextResultKind::AckTimeout, L"等待手机端写入确认超时，请检查手机端是否在线");
+            continue;
         }
 
         if (cmd.type == CommandType::Shutdown) {
@@ -905,14 +1213,17 @@ void BleGattServer::WorkerLoop() {
         switch (cmd.type) {
             case CommandType::StartOrRebuild:
             case CommandType::RestartService:
+                impl_->FailPendingAckIfAny(*this, SendTextResultKind::Disconnected, L"蓝牙服务重建，本次投送已中断");
                 impl_->RunRebuildWithGuard(*this, cmd.reason);
                 break;
 
             case CommandType::ResetBluetoothRadio:
+                impl_->FailPendingAckIfAny(*this, SendTextResultKind::Disconnected, L"正在重置电脑蓝牙，本次投送已中断");
                 impl_->ResetBluetoothRadioOnWorker(*this);
                 break;
 
             case CommandType::RadioTurnedOff:
+                impl_->FailPendingAckIfAny(*this, SendTextResultKind::Disconnected, L"电脑蓝牙已关闭，本次投送已中断");
                 impl_->RevokeAndClearProvider(logger_);
                 EmitStatus(BleStatusKind::BluetoothOff, L"蓝牙未开启");
                 break;
@@ -941,6 +1252,18 @@ void BleGattServer::WorkerLoop() {
             case CommandType::LinkStateChanged:
                 impl_->HandleLinkStateChangedOnWorker(
                     *this, cmd.deviceId, cmd.linkConnected, cmd.maxPduSize, cmd.reason);
+                break;
+
+            case CommandType::MaxPduChanged:
+                impl_->HandleMaxPduChangedOnWorker(*this, cmd.deviceId, cmd.maxPduSize);
+                break;
+
+            case CommandType::SendText:
+                impl_->HandleSendTextOnWorker(*this, cmd.payload, cmd.preview);
+                break;
+
+            case CommandType::AckReceived:
+                impl_->HandleAckReceivedOnWorker(*this, cmd.ackedMsgId, cmd.ackResultCode);
                 break;
 
             case CommandType::DeviceChanged:

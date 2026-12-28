@@ -46,6 +46,10 @@ interface BleClientListener {
     fun onStateChanged(stateText: String, deviceName: String?, address: String?, bondState: Int?, mtu: Int?)
     fun onDevicesUpdated(devices: List<DiscoveredDevice>)
     fun onMessageReceived(text: String, byteLength: Int)
+    fun onClipboardTextReceived(msgId: Int, text: String, byteLength: Int): Boolean {
+        onMessageReceived(text, byteLength)
+        return true
+    }
     fun onMessageSent(text: String, byteLength: Int, success: Boolean, status: Int)
     fun onPendingPairingChanged(pending: PendingPairingState?) {}
 }
@@ -87,6 +91,9 @@ class BleClientManager(
     private var pendingWriteTotalBytes: Int = 0
     private val writeQueue = ArrayDeque<ByteArray>()
     private var queuedNextWriteText: String? = null
+    private var isAckWriteInFlight: Boolean = false
+    private val pendingAckQueue = ArrayDeque<ByteArray>()
+    private val incomingReassembler = FrameReassembler()
     private var nextMsgId: Int = Random.nextInt(1, 0x10000)
 
     private fun allocateMsgId(): Int {
@@ -445,6 +452,9 @@ class BleClientManager(
                 }
                 log("[服务变更] 收到对端 onServiceChanged，不断物理链路重新发现服务并恢复 Notify 订阅...")
                 cancelL4Timers()
+                incomingReassembler.reset()
+                isAckWriteInFlight = false
+                pendingAckQueue.clear()
                 isChannelReady = false
                 textCharacteristic = null
                 isInitializing = true
@@ -519,7 +529,7 @@ class BleClientManager(
                     closeDetachedGattSafely(g)
                     return@post
                 }
-                handleIncomingBytes(copied)
+                handleIncomingBytes(g, copied)
             }
         }
 
@@ -539,7 +549,7 @@ class BleClientManager(
                         closeDetachedGattSafely(g)
                         return@post
                     }
-                    handleIncomingBytes(copied)
+                    handleIncomingBytes(g, copied)
                 }
             }
         }
@@ -556,6 +566,20 @@ class BleClientManager(
                 }
                 if (characteristic.uuid != BleConstants.CHAR_UUID) return@post
 
+                if (isAckWriteInFlight) {
+                    isAckWriteInFlight = false
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        log("[反向回执] 已向电脑发送剪贴板写入确认回执")
+                    } else {
+                        log("[反向回执] 向电脑发送确认回执失败 (status=$status)")
+                    }
+                    if (!flushPendingAckIfAny()) {
+                        flushQueuedNextWriteIfAny()
+                    }
+                    schedulePriorityFallbackIfNeeded(g)
+                    return@post
+                }
+
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     val failedText = pendingWriteText ?: ""
                     val totalLen = pendingWriteTotalBytes
@@ -563,7 +587,9 @@ class BleClientManager(
                     pendingWriteTotalBytes = 0
                     writeQueue.clear()
                     listener.onMessageSent(failedText, totalLen, false, status)
-                    flushQueuedNextWriteIfAny()
+                    if (!flushPendingAckIfAny()) {
+                        flushQueuedNextWriteIfAny()
+                    }
                     schedulePriorityFallbackIfNeeded(g)
                     return@post
                 }
@@ -583,7 +609,9 @@ class BleClientManager(
                             failQueuedNextWriteIfAny(writeStatus)
                             resetBrokenGattAndFallback(g)
                         } else {
-                            flushQueuedNextWriteIfAny()
+                            if (!flushPendingAckIfAny()) {
+                                flushQueuedNextWriteIfAny()
+                            }
                             schedulePriorityFallbackIfNeeded(g)
                         }
                     }
@@ -595,7 +623,9 @@ class BleClientManager(
                 pendingWriteText = null
                 pendingWriteTotalBytes = 0
                 listener.onMessageSent(sent, totalLen, true, status)
-                flushQueuedNextWriteIfAny()
+                if (!flushPendingAckIfAny()) {
+                    flushQueuedNextWriteIfAny()
+                }
                 schedulePriorityFallbackIfNeeded(g)
             }
         }
@@ -1870,6 +1900,9 @@ class BleClientManager(
         pendingWriteTotalBytes = 0
         writeQueue.clear()
         queuedNextWriteText = null
+        isAckWriteInFlight = false
+        pendingAckQueue.clear()
+        incomingReassembler.reset()
 
         val oldGatt = gatt
         gatt = null
@@ -2087,7 +2120,8 @@ class BleClientManager(
         }
     }
 
-    private fun isWriteInFlight(): Boolean = pendingWriteText != null || writeQueue.isNotEmpty()
+    private fun isWriteInFlight(): Boolean =
+        isAckWriteInFlight || pendingWriteText != null || writeQueue.isNotEmpty()
 
     private fun isPhysicallyConnected(device: BluetoothDevice?): Boolean {
         if (device == null || adapter?.isEnabled != true) return false
@@ -2147,9 +2181,90 @@ class BleClientManager(
         return currentDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
     }
 
-    private fun handleIncomingBytes(bytes: ByteArray) {
-        val text = bytes.toString(Charsets.UTF_8)
-        listener.onMessageReceived(text, bytes.size)
+    private fun handleIncomingBytes(g: BluetoothGatt, bytes: ByteArray) {
+        val result = incomingReassembler.feedFrame(bytes, SystemClock.uptimeMillis())
+        when (result.status) {
+            FrameReassembler.FeedStatus.IN_PROGRESS -> {
+                if (result.chunkIndex == 0) {
+                    log("[反向重组] 开始接收电脑分片消息 msgId=${result.msgId} (共 ${result.totalChunks} 帧)")
+                    boostConnectionPriorityIfNeeded(g, result.totalChunks)
+                }
+            }
+            FrameReassembler.FeedStatus.COMPLETED -> {
+                if (result.totalChunks > 1) {
+                    log("[反向重组] 收齐电脑完整消息 msgId=${result.msgId} (${result.totalChunks} 帧, ${result.payload.size} B)")
+                }
+                if (result.msgType == FrameCodec.MSG_TYPE_CLIPBOARD_TEXT) {
+                    val text = result.payload.toString(Charsets.UTF_8)
+                    val writeOk = listener.onClipboardTextReceived(result.msgId, text, result.payload.size)
+                    sendReceiveAck(result.msgId, writeOk)
+                } else {
+                    log("[反向重组] 忽略未知消息类型 msgType=${result.msgType}")
+                }
+                schedulePriorityFallbackIfNeeded(g)
+            }
+            FrameReassembler.FeedStatus.DROPPED_INVALID -> {
+                log("[反向重组] 丢弃非法 Notify 帧 (rawLen=${bytes.size})")
+            }
+            FrameReassembler.FeedStatus.DROPPED_MISMATCH -> {
+                log("[反向重组] 丢弃乱序或不匹配 Notify 帧 msgId=${result.msgId} chunk=${result.chunkIndex}/${result.totalChunks}")
+            }
+            FrameReassembler.FeedStatus.DROPPED_OVERFLOW -> {
+                log("[反向重组] 电脑消息超过 16 KB 上限，已清空半包")
+                schedulePriorityFallbackIfNeeded(g)
+            }
+        }
+    }
+
+    private fun sendReceiveAck(ackedMsgId: Int, writeOk: Boolean) {
+        val g = gatt
+        val ch = textCharacteristic
+        if (g == null || ch == null || !isChannelReady()) {
+            log("[反向回执] 通道未就绪，跳过发送回执 (ackedMsgId=$ackedMsgId)")
+            return
+        }
+        val ackFrame = FrameCodec.encodeReceiveAck(
+            ackedMsgId = ackedMsgId,
+            ackFrameMsgId = allocateMsgId(),
+            success = writeOk,
+        )
+        if (isWriteInFlight()) {
+            pendingAckQueue.addLast(ackFrame)
+            log("[反向回执] 当前有写入在途，回执帧已排队等待 (ackedMsgId=$ackedMsgId)")
+            return
+        }
+        dispatchAckFrame(g, ch, ackFrame)
+    }
+
+    private fun flushPendingAckIfAny(): Boolean {
+        if (isWriteInFlight() || pendingAckQueue.isEmpty()) return false
+        val g = gatt ?: return false
+        val ch = textCharacteristic ?: return false
+        if (!isChannelReady()) {
+            pendingAckQueue.clear()
+            return false
+        }
+        val nextAck = pendingAckQueue.removeFirst()
+        return dispatchAckFrame(g, ch, nextAck)
+    }
+
+    private fun dispatchAckFrame(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        ackFrame: ByteArray,
+    ): Boolean {
+        isAckWriteInFlight = true
+        val status = writeCharacteristicCompat(g, ch, ackFrame)
+        if (status != STATUS_SUCCESS) {
+            isAckWriteInFlight = false
+            log("[反向回执] 同步下发回执帧失败 (status=$status/${writeStatusName(status)})")
+            if (isBrokenLinkWriteStatus(status)) {
+                pendingAckQueue.clear()
+                resetBrokenGattAndFallback(g)
+            }
+            return false
+        }
+        return true
     }
 
     private fun writeDescriptorCompat(

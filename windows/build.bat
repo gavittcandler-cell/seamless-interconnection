@@ -10,8 +10,10 @@ if not exist "%OBJ_DIR%" mkdir "%OBJ_DIR%"
 if not exist "%OBJ_DIR%\test" mkdir "%OBJ_DIR%\test"
 
 set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" (
-    echo [ERROR] vcvars64.bat not found at "%VCVARS%"
+    echo [ERROR] vcvars64.bat not found
     exit /b 1
 )
 
@@ -21,7 +23,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "COMMON_FLAGS=/nologo /std:c++20 /EHsc /utf-8 /W4 /O2 /DNDEBUG /DUNICODE /D_UNICODE"
+set "CPP_STD_FLAGS=/std:c++20"
+if "%WindowsSDKVersion:~0,6%"=="10.0.1" set "CPP_STD_FLAGS=/std:c++17 /await /wd5205"
+set "COMMON_FLAGS=/nologo %CPP_STD_FLAGS% /EHsc /utf-8 /W4 /O2 /DNDEBUG /DUNICODE /D_UNICODE"
 
 echo [1/3] Compiling SeamlessWindows.exe ...
 rc /nologo /fo "%OBJ_DIR%\app_icon.res" "%SCRIPT_DIR%src\app_icon.rc"
@@ -36,6 +40,9 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\\" ^
     "%SCRIPT_DIR%src\single_instance.cpp" ^
     "%SCRIPT_DIR%src\autostart_manager.cpp" ^
     "%SCRIPT_DIR%src\clipboard_writer.cpp" ^
+    "%SCRIPT_DIR%src\clipboard_reader.cpp" ^
+    "%SCRIPT_DIR%src\hotkey_util.cpp" ^
+    "%SCRIPT_DIR%src\hotkey_dialog.cpp" ^
     "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%src\ble_gatt_server.cpp" ^
@@ -58,6 +65,8 @@ cl %COMMON_FLAGS% /Fo"%OBJ_DIR%\test\\" ^
     "%SCRIPT_DIR%src\single_instance.cpp" ^
     "%SCRIPT_DIR%src\autostart_manager.cpp" ^
     "%SCRIPT_DIR%src\clipboard_writer.cpp" ^
+    "%SCRIPT_DIR%src\clipboard_reader.cpp" ^
+    "%SCRIPT_DIR%src\hotkey_util.cpp" ^
     "%SCRIPT_DIR%src\frame_reassembler.cpp" ^
     "%SCRIPT_DIR%src\recovery_guard.cpp" ^
     "%SCRIPT_DIR%tests\unit_tests.cpp" ^

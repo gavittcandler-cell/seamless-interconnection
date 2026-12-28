@@ -1,4 +1,5 @@
 #include "config_store.h"
+#include "hotkey_util.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -60,6 +61,26 @@ AppConfig ConfigStore::Load() const {
             } else if (val == "1" || val == "true" || val == "yes" || val == "on") {
                 cfg.notifyOnClipboard = true;
             }
+        } else if (key == "send_hotkey_modifiers") {
+            try {
+                const unsigned long parsed = std::stoul(val);
+                cfg.sendHotkeyModifiers = NormalizeHotkeyModifiers(static_cast<uint32_t>(parsed));
+            } catch (...) {
+                cfg.sendHotkeyModifiers = 0;
+            }
+        } else if (key == "send_hotkey_vk") {
+            try {
+                const unsigned long parsed = std::stoul(val);
+                cfg.sendHotkeyVk = static_cast<uint32_t>(parsed);
+            } catch (...) {
+                cfg.sendHotkeyVk = 0;
+            }
+        }
+    }
+    if (cfg.sendHotkeyModifiers != 0 || cfg.sendHotkeyVk != 0) {
+        if (ValidateHotkeyCombination(cfg.sendHotkeyModifiers, cfg.sendHotkeyVk) != HotkeyValidationError::None) {
+            cfg.sendHotkeyModifiers = 0;
+            cfg.sendHotkeyVk = 0;
         }
     }
     return cfg;
@@ -79,6 +100,8 @@ bool ConfigStore::Save(const AppConfig& config) const {
         }
         out << "[general]\n";
         out << "notify_on_clipboard=" << (config.notifyOnClipboard ? "1" : "0") << "\n";
+        out << "send_hotkey_modifiers=" << config.sendHotkeyModifiers << "\n";
+        out << "send_hotkey_vk=" << config.sendHotkeyVk << "\n";
         out.flush();
         if (!out.good()) {
             return false;
