@@ -99,11 +99,11 @@
 
 ## 4. 进程保活与系统省电机制
 
-android内存回收和缓存冻结：
+android内存回收和缓存冻结（[进程和应用生命周期](https://developer.android.google.cn/guide/components/activities/process-lifecycle)）：
 
 1. android进程优先级：前台进程>可见进程>服务进程>缓存进程。处于后台且没有活跃服务的进程，会立刻转入缓存进程
 2. 内存充足时，缓存进程精致片刻后被缓存冻结，不分配CPU、无法执行；内存不足时，系统按优先级回收内存，应用进程被杀死
-3. 后台服务属于服务进程，通过调用`startForeground()`成为前台服务，归属于前台进程。**具有前台服务的进程不会被转入缓存进程**
+3. 后台服务属于服务进程，通过调用`startForeground()`成为前台服务，归属于可见进程。**具有前台服务的进程不会被转入缓存进程**
 4. 默认允许（前台服务）：用户主动触发；开机广播的`connectedDevice` 类型并具备相应权限
 5. 默认禁止（前台服务）：其他系统纯后台拉起，如`START_STICKY`触发的服务重建、系统优化广播。需加入电池优化白名单
 
@@ -118,7 +118,6 @@ HyperOS 国内版补充策略（Redmi K70 Ultra / OS2.0.210.0 实证）：
 1. **自启动（`MIUIOP 10008`）**：国内版默认关闭，统一拦截 `BOOT_COMPLETED` 开机广播与 `START_STICKY` 被杀重建；开启后二者均放行。
 2. **省电策略「无限制」（`noRestrict`）**：一步联动加入 Android `deviceidle` 电池优化白名单、永久放行 `RUN_ANY_IN_BACKGROUND`（否则后台静默忽略 `startForeground()`），并进入 SmartPower / Millet 墓碑冻结白名单（默认「智能限制」下仅在蓝牙活跃连接时临时豁免，断连空窗期息屏 5 秒即被冻结）。
 3. **多任务划卡与锁定**：国内版单卡上划会连带前台服务一并强杀；可通过 `MainActivity` 退后台超时 `finishAndRemoveTask()` 消除卡片防误划，配合「手机管家 → 加速优化 → 锁定任务」豁免一键清理与锁屏清理。
-
 
 
 
